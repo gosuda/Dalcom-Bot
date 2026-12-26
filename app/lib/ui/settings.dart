@@ -293,16 +293,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
             future: _status,
             builder: (context, snapshot) => _pushSwitch(snapshot),
           ),
-          if (ComfortScope.maybeOf(context) case final comfort?) ...[
-            const SizedBox(height: 24),
-            _ComfortSection(comfort: comfort),
-          ],
           const SizedBox(height: 12),
           ListTile(
             leading: const Icon(Icons.logout),
             title: const Text('Sign out'),
             onTap: _signOut,
           ),
+          if (ComfortScope.maybeOf(context) case final comfort?) ...[
+            const SizedBox(height: 24),
+            _ComfortSection(comfort: comfort),
+          ],
         ],
       ),
     );

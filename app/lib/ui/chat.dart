@@ -294,6 +294,9 @@ class _ChatViewState extends State<ChatView> {
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 8),
                   child: TextButton.icon(
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(48, 48),
+                    ),
                     onPressed: () =>
                         setState(() => _bannersCompacted = !_bannersCompacted),
                     icon: Icon(
