@@ -157,6 +157,12 @@ type machine struct {
 	// no screenshot while the tab in front shows one of them.
 	// +checklocks:mu
 	filledDocuments []string
+	// meetingBot is the bot that joined the active browser meeting on this
+	// computer, so no other bot of the account reads or leaves it without its
+	// own join.
+	//
+	// +checklocks:mu
+	meetingBot port.BotID
 
 	// unrecorded is a hibernation whose computer stopped but whose record
 	// write failed: the next settle stores it, so the save is not lost.
@@ -602,6 +608,7 @@ func (m *machine) leaveReady(ctx context.Context, when leaving) (port.Computer, 
 		return nil, nil
 	}
 	m.run = nil
+	m.meetingBot = ""
 	if m.idle != nil {
 		m.idle.Stop()
 		m.idle = nil
@@ -731,4 +738,27 @@ func newScreenPassword() string {
 	}
 
 	return string(b)
+}
+
+func (m *machine) setMeetingBot(bot port.BotID) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.meetingBot = bot
+}
+
+func (m *machine) clearMeetingBot(bot port.BotID) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if bot == "" || m.meetingBot == bot {
+		m.meetingBot = ""
+	}
+}
+
+func (m *machine) meetingOwner() port.BotID {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return m.meetingBot
 }

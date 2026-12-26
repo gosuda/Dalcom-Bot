@@ -202,6 +202,7 @@ func (r *runner) run() {
 		actor := r.stoppedBy
 		r.mu.Unlock()
 
+		r.env.leaveJoinedMeeting(context.WithoutCancel(r.ctx))
 		r.finish(port.TaskStatus{State: port.TaskDone, Stopped: true}, actor)
 	case errors.Is(cause, errShuttingDown), errors.Is(err, errTaskEnded):
 		r.keepRan()

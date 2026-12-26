@@ -155,7 +155,7 @@ func (a *App) AcceptInvite(ctx context.Context, acceptance port.InviteAcceptance
 	presented := hashToken(acceptance.Code)
 
 	err := a.repo.Tx(ctx, func(ctx context.Context, tx port.RepoTx) error {
-		_, err := admittingInvite(ctx, tx, presented, acceptance.Email)
+		_, err := admittingAccountInvite(ctx, tx, presented, acceptance.Email)
 
 		return err
 	})
@@ -171,7 +171,7 @@ func (a *App) AcceptInvite(ctx context.Context, acceptance port.InviteAcceptance
 	var sess port.Session
 
 	err = a.repo.Tx(ctx, func(ctx context.Context, tx port.RepoTx) error {
-		inv, err := admittingInvite(ctx, tx, presented, acceptance.Email)
+		inv, err := admittingAccountInvite(ctx, tx, presented, acceptance.Email)
 		if err != nil {
 			return err
 		}
@@ -199,6 +199,25 @@ func (a *App) AcceptInvite(ctx context.Context, acceptance port.InviteAcceptance
 	}
 
 	return sess, nil
+}
+
+// admittingAccountInvite checks admittingInvite for a new account, and refuses
+// an unaddressed invite when email belongs to a configured single sign-on
+// domain, so no open invite holds an address before its SSO holder signs in.
+func admittingAccountInvite(ctx context.Context, tx port.RepoTx, presented port.TokenHash, email string) (port.InviteRecord, error) {
+	inv, err := admittingInvite(ctx, tx, presented, email)
+	if err != nil || inv.Email != "" {
+		return inv, err
+	}
+
+	switch prov, err := tx.SSOProviderByDomain(ctx, emailDomain(email)); {
+	case err == nil:
+		return port.InviteRecord{}, &port.SSODomainError{Issuer: prov.Issuer}
+	case errors.Is(err, port.ErrNotFound):
+		return inv, nil
+	default:
+		return port.InviteRecord{}, err
+	}
 }
 
 // admittingInvite returns the invite whose code hash is presented while it
