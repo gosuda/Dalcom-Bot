@@ -1,6 +1,7 @@
-// Command dalbang is the dalbang server. Its subcommand serve runs the API
-// until SIGINT or SIGTERM. On Linux, serve launches the subcommand computer
-// once for each running computer, as that computer's locked gvx worker.
+// Command dalbang is the dalbang server and terminal client. Its subcommand
+// serve runs the API until SIGINT or SIGTERM, and tui opens the keyboard-first
+// terminal client. On Linux, serve launches the subcommand computer once for
+// each running computer, as that computer's locked gvx worker.
 package main
 
 import (
@@ -16,7 +17,7 @@ import (
 	httpin "gosuda.org/dalbang/internal/in/http"
 )
 
-const usage = "usage: dalbang serve [-config file]"
+const usage = "usage: dalbang <serve|tui> [flags]"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -26,6 +27,7 @@ func main() {
 
 	commands := platformCommands()
 	commands["serve"] = serveCommand
+	commands["tui"] = tuiCommand
 
 	command, ok := commands[os.Args[1]]
 	if !ok {
