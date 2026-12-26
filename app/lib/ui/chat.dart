@@ -15,8 +15,8 @@ import '../voice/devices.dart';
 import '../voice/pcm.dart';
 import 'act.dart';
 import 'approval_card.dart';
-import 'mcp_question.dart';
 import 'focus_dock.dart';
+import 'mcp_question.dart';
 import 'secure_form.dart';
 import 'theme.dart';
 import 'voice.dart';
@@ -234,15 +234,16 @@ class _ChatViewState extends State<ChatView> {
     }
   }
 
-  Future<void> _send() async {
-    final text = _draft.text;
+  Future<void> _send() => _postText(_draft.text, clearDraft: true);
+
+  Future<void> _postText(String text, {required bool clearDraft}) async {
     if (text.trim().isEmpty || _sending) {
       return;
     }
     setState(() => _sending = true);
     try {
       await widget.feed.post(text);
-      if (mounted) {
+      if (clearDraft && mounted) {
         _draft.clear();
       }
     } on Exception catch (e) {
@@ -293,9 +294,8 @@ class _ChatViewState extends State<ChatView> {
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 8),
                   child: TextButton.icon(
-                    onPressed: () => setState(
-                      () => _bannersCompacted = !_bannersCompacted,
-                    ),
+                    onPressed: () =>
+                        setState(() => _bannersCompacted = !_bannersCompacted),
                     icon: Icon(
                       _bannersCompacted ? Icons.unfold_more : Icons.unfold_less,
                       size: 18,
@@ -354,12 +354,13 @@ class _ChatViewState extends State<ChatView> {
             if (_showFocusDock)
               FocusDock(
                 comfort: ComfortScope.maybeOf(context) ?? _localComfort,
-                askBotBreakdown: (goal) {
-                  _draft.text =
-                      'Please break down "$goal" into 3 to 5 tiny, '
-                      'low-pressure micro-steps using plan_micro_steps.';
-                  unawaited(_send());
-                },
+                askBotBreakdown: (goal) => unawaited(
+                  _postText(
+                    'Please break down "$goal" into 3 to 5 tiny, '
+                    'low-pressure micro-steps using plan_micro_steps.',
+                    clearDraft: false,
+                  ),
+                ),
                 sendParkedThought: (thought) {
                   final existing = _draft.text.trimRight();
                   _draft.text = existing.isEmpty

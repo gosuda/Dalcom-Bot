@@ -9,10 +9,14 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../fakes.dart';
+import '../harness.dart';
 import '../team_fakes.dart';
 
 void main() {
-  test('extracts checklist micro-steps and advances one at a time', () {
+  setUp(useMemoryPrefs);
+
+  test('extracts checklist micro-steps, persists settings, and resets session '
+      'notes', () async {
     final comfort = ComfortPreferences();
     final extracted = extractMicroStepsFromMarkdown(
       'Focus plan:\n- [ ] Open the draft\n- [ ] Write two bullets\n- [x] Done',
@@ -29,8 +33,23 @@ void main() {
 
     comfort.parkThought('Check tea kettle');
     expect(comfort.parkedThoughts, ['Check tea kettle']);
-    comfort.removeParkedThoughtAt(0);
+    comfort.startBodyDoubling(minutes: 25, label: 'Report draft');
+    expect(comfort.focusBlock, isNotNull);
+
+    comfort.setPalette(CalmPalette.softNight);
+    comfort.setCalmTimers(true);
+    comfort.setTextScale(1.15);
+
+    final reloaded = ComfortPreferences();
+    await reloaded.load();
+    expect(reloaded.palette, CalmPalette.softNight);
+    expect(reloaded.calmTimers, isTrue);
+    expect(reloaded.textScale, 1.15);
+
+    comfort.clearSessionData();
+    expect(comfort.steps, isEmpty);
     expect(comfort.parkedThoughts, isEmpty);
+    expect(comfort.focusBlock, isNull);
   });
 
   testWidgets('Settings toggles notifications both on and off and updates '
@@ -69,8 +88,7 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    Finder notifTile() =>
-        find.widgetWithText(SwitchListTile, 'Notifications');
+    Finder notifTile() => find.widgetWithText(SwitchListTile, 'Notifications');
 
     await tester.tap(find.text('Notifications'));
     await tester.pumpAndSettle();
@@ -89,6 +107,31 @@ void main() {
     await tester.tap(find.text('Soft night'));
     await tester.pumpAndSettle();
     expect(comfort.palette, CalmPalette.softNight);
+  });
+
+  testWidgets('FocusDock breakdown posts prompt without overwriting composer '
+      'draft', (tester) async {
+    final api = FakeApi()..botList = [scout];
+    final h = ShellHarness(tester, api, FakeNotifier());
+    await h.open();
+
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Message'),
+      'Keep my half-written message safe',
+    );
+    await tester.tap(find.byTooltip('Focus & micro-steps'));
+    await tester.pumpAndSettle();
+
+    await tester.enterText(
+      find.widgetWithText(TextField, 'First tiny step (or goal to break down)'),
+      'Finish Q4 summary',
+    );
+    await tester.tap(find.text('Break down'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Keep my half-written message safe'), findsOneWidget);
+    expect(api.posted.single.$2, contains('Finish Q4 summary'));
+    await h.close();
   });
 
   testWidgets('calm timers replace 1-second approval countdowns with a gentle '
@@ -116,14 +159,8 @@ void main() {
       ),
     );
 
-    expect(
-      find.text('Open for about 5 min · take your time'),
-      findsOneWidget,
-    );
+    expect(find.text('Open for about 5 min · take your time'), findsOneWidget);
     await tester.pump(const Duration(seconds: 15));
-    expect(
-      find.text('Open for about 5 min · take your time'),
-      findsOneWidget,
-    );
+    expect(find.text('Open for about 5 min · take your time'), findsOneWidget);
   });
 }

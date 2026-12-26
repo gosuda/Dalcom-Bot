@@ -250,9 +250,8 @@ class _DalbangAppState extends State<DalbangApp> {
             return child ?? const SizedBox.shrink();
           }
           return MediaQuery(
-            data: MediaQuery.of(context).copyWith(
-              textScaler: TextScaler.linear(_comfort.textScale),
-            ),
+            data: MediaQuery.of(context)
+                .copyWith(textScaler: TextScaler.linear(_comfort.textScale)),
             child: child,
           );
         },
@@ -368,8 +367,13 @@ class _DalbangAppState extends State<DalbangApp> {
       try {
         await api.signOut();
       } on Exception {
-        // An offline or expired server session never traps the person signed
-        // in locally.
+        // An offline or unreachable server never traps the person signed in
+        // locally, and discard forgets the kept session on this device first.
+        try {
+          await api.discard();
+        } on Exception {
+          // discard already cleared the kept session before contacting server.
+        }
       } finally {
         await _forgetSession();
         _showSignIn(_serverToAsk);
@@ -377,10 +381,12 @@ class _DalbangAppState extends State<DalbangApp> {
     },
   );
 
-  /// _forgetSession drops the session, and the MCP sign-ins and X links it
-  /// started, whose returns finish nothing for whoever signs in next.
+  /// _forgetSession drops the session, session-bound focus notes, and the MCP
+  /// sign-ins and X links it started, whose returns finish nothing for whoever
+  /// signs in next.
   Future<void> _forgetSession() async {
     _session = null;
+    _comfort.clearSessionData();
     await widget.mcpStarts?.clear();
     await widget.xStarts?.clear();
   }

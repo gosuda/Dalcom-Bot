@@ -13,6 +13,8 @@ import (
 	"gosuda.org/dalbang/internal/port"
 )
 
+const escapeFlushDelay = 40 * time.Millisecond
+
 // Options configures an interactive TUI session.
 type Options struct {
 	Client  *Client
@@ -30,6 +32,57 @@ type botEvent struct {
 	env   EventEnvelope
 }
 
+type slashHandler func(*App, context.Context, string) bool
+
+var keyActions = map[KeyKind]func(*App, context.Context){
+	KeyCtrlB:    (*App).toggleQuietMode,
+	KeyCtrlF:    func(a *App, _ context.Context) { a.state.ShowFocusDock = !a.state.ShowFocusDock },
+	KeyCtrlT:    (*App).cycleTheme,
+	KeyCtrlU:    func(a *App, _ context.Context) { a.state.Draft = nil },
+	KeyCtrlX:    (*App).stopCurrentTask,
+	KeyAltUp:    func(a *App, _ context.Context) { a.state.SelectBot(a.state.Selected - 1) },
+	KeyAltDown:  func(a *App, _ context.Context) { a.state.SelectBot(a.state.Selected + 1) },
+	KeyPageUp:   func(a *App, _ context.Context) { a.state.ScrollFromEnd += 5 },
+	KeyPageDown: func(a *App, _ context.Context) { a.state.ScrollFromEnd = max(0, a.state.ScrollFromEnd-5) },
+	KeyAltAllow: func(a *App, ctx context.Context) { a.decideOpenCard(ctx, port.VerdictAllowOnce) },
+	KeyAltDeny:  func(a *App, ctx context.Context) { a.decideOpenCard(ctx, port.VerdictDeny) },
+	KeyAltNext:  func(a *App, _ context.Context) { a.state.CompleteCurrentStep() },
+	KeyBackspace: func(a *App, _ context.Context) {
+		if len(a.state.Draft) > 0 {
+			a.state.Draft = a.state.Draft[:len(a.state.Draft)-1]
+		}
+	},
+}
+
+var slashCommands = map[string]slashHandler{
+	"/quit":       func(*App, context.Context, string) bool { return true },
+	"/exit":       func(*App, context.Context, string) bool { return true },
+	"/signout":    func(a *App, ctx context.Context, _ string) bool { _ = a.client.SignOut(ctx); return true },
+	"/help":       func(a *App, _ context.Context, _ string) bool { a.showHelp(); return false },
+	"/quiet":      func(a *App, _ context.Context, _ string) bool { a.state.QuietMode = !a.state.QuietMode; return false },
+	"/calm":       func(a *App, _ context.Context, _ string) bool { a.state.QuietMode = !a.state.QuietMode; return false },
+	"/theme":      func(a *App, _ context.Context, arg string) bool { a.switchTheme(arg); return false },
+	"/step":       func(a *App, _ context.Context, arg string) bool { a.addStep(arg); return false },
+	"/done":       func(a *App, _ context.Context, _ string) bool { a.state.CompleteCurrentStep(); return false },
+	"/next":       func(a *App, _ context.Context, _ string) bool { a.state.CompleteCurrentStep(); return false },
+	"/clearsteps": func(a *App, _ context.Context, _ string) bool { a.clearSteps(); return false },
+	"/focus":      func(a *App, _ context.Context, arg string) bool { a.state.StartFocus(time.Now(), arg); return false },
+	"/park":       func(a *App, _ context.Context, arg string) bool { a.parkThought(arg); return false },
+	"/capture":    func(a *App, _ context.Context, arg string) bool { a.parkThought(arg); return false },
+	"/parked":     func(a *App, _ context.Context, _ string) bool { a.showParked(); return false },
+	"/allow": func(a *App, ctx context.Context, _ string) bool {
+		a.decideOpenCard(ctx, port.VerdictAllowOnce)
+		return false
+	},
+	"/deny": func(a *App, ctx context.Context, _ string) bool {
+		a.decideOpenCard(ctx, port.VerdictDeny)
+		return false
+	},
+	"/stop": func(a *App, ctx context.Context, _ string) bool { a.stopCurrentTask(ctx); return false },
+	"/bot":  func(a *App, _ context.Context, arg string) bool { a.switchBotArg(arg); return false },
+	"/new":  func(a *App, ctx context.Context, arg string) bool { a.createNewBot(ctx, arg); return false },
+}
+
 // App coordinates terminal input, live WebSocket bot streams, and rendering.
 type App struct {
 	client *Client
@@ -41,6 +94,7 @@ type App struct {
 
 	events chan botEvent
 
+	watchWG sync.WaitGroup
 	watchMu sync.Mutex
 	// +checklocks:watchMu
 	watched map[port.BotID]context.CancelFunc
@@ -58,8 +112,12 @@ func NewApp(opts Options) *App {
 	}
 
 	return &App{
-		client:  opts.Client,
-		state:   NewState(opts.Theme, opts.NoColor, opts.Calm),
+		client: opts.Client,
+		state: NewState(StateConfig{
+			Theme:   opts.Theme,
+			NoColor: opts.NoColor,
+			Calm:    opts.Calm,
+		}),
 		in:      in,
 		out:     out,
 		inFD:    opts.InFD,
@@ -92,77 +150,163 @@ func (a *App) Bootstrap(ctx context.Context) error {
 // Run enters raw terminal mode and drives the TUI until ctx ends or the person quits.
 func (a *App) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	defer a.stopWatches()
+	defer func() {
+		cancel()
+		a.stopWatches()
+	}()
 
 	if err := a.Bootstrap(ctx); err != nil {
 		return err
 	}
 
+	cleanupTerm, isRaw := a.enterTerminal()
+	defer cleanupTerm()
+
+	rawCh := make(chan []byte, 32)
+	var inputWG sync.WaitGroup
+	inputWG.Go(func() { a.readInput(ctx, rawCh) })
+
+	a.draw(isRaw)
+
+	return a.eventLoop(ctx, rawCh, isRaw)
+}
+
+func (a *App) enterTerminal() (func(), bool) {
 	restore, isRaw := enableRawMode(a.inFD)
-	defer restore()
+	a.state.Width, a.state.Height = termSize(a.outFD)
 
-	w, h := termSize(a.outFD)
-	a.state.Width, a.state.Height = w, h
-
-	if isRaw {
-		_, _ = io.WriteString(a.out, "\x1b[?1049h\x1b[?25l")
-		defer func() { _, _ = io.WriteString(a.out, "\x1b[?25h\x1b[?1049l\x1b[0m") }()
+	if !isRaw {
+		return restore, false
 	}
 
+	_, _ = io.WriteString(a.out, "\x1b[?1049h\x1b[?25l")
+
+	return func() {
+		_, _ = io.WriteString(a.out, "\x1b[?25h\x1b[?1049l\x1b[0m")
+		restore()
+	}, true
+}
+
+type loopChannels struct {
+	rawCh      <-chan []byte
+	resizeCh   <-chan os.Signal
+	minuteTick *time.Ticker
+	escTimer   *time.Timer
+	decoder    KeyDecoder
+	isRaw      bool
+}
+
+func (a *App) eventLoop(ctx context.Context, rawCh <-chan []byte, isRaw bool) error {
 	resizeCh := make(chan os.Signal, 1)
 	stopResize := notifyResize(resizeCh)
 	defer stopResize()
 
-	keysCh := make(chan KeyEvent, 64)
-	go a.readInput(ctx, keysCh)
-
 	minuteTick := time.NewTicker(time.Minute)
 	defer minuteTick.Stop()
 
-	a.draw(isRaw)
+	escTimer := time.NewTimer(time.Hour)
+	escTimer.Stop()
+	defer escTimer.Stop()
 
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-resizeCh:
-			a.state.Width, a.state.Height = termSize(a.outFD)
-			a.draw(isRaw)
-		case <-minuteTick.C:
-			if a.state.Focus != nil || (a.state.CurrentBot() != nil && len(a.state.CurrentBot().Approvals) > 0) {
-				a.draw(isRaw)
-			}
-		case bev := <-a.events:
-			a.state.ApplyEvent(bev.botID, bev.env)
-			a.draw(isRaw)
-		case kev, ok := <-keysCh:
-			if !ok || a.HandleKey(ctx, kev) {
-				return nil
-			}
-			a.draw(isRaw)
-		}
+	lc := &loopChannels{
+		rawCh:      rawCh,
+		resizeCh:   resizeCh,
+		minuteTick: minuteTick,
+		escTimer:   escTimer,
+		isRaw:      isRaw,
+	}
+
+	for !a.stepLoop(ctx, lc) {
+	}
+
+	return nil
+}
+
+func (a *App) stepLoop(ctx context.Context, lc *loopChannels) bool {
+	select {
+	case <-ctx.Done():
+		return true
+	case <-lc.resizeCh:
+		a.state.Width, a.state.Height = termSize(a.outFD)
+		a.draw(lc.isRaw)
+
+		return false
+	case <-lc.minuteTick.C:
+		a.redrawIfTimedSurface(lc.isRaw)
+
+		return false
+	case bev := <-a.events:
+		a.state.ApplyEvent(bev.botID, bev.env)
+		a.draw(lc.isRaw)
+
+		return false
+	case <-lc.escTimer.C:
+		return a.applyKeys(ctx, lc.decoder.FlushEscape(), lc.isRaw)
+	case chunk, ok := <-lc.rawCh:
+		return a.onInputChunk(ctx, lc, chunk, ok)
 	}
 }
 
-func (a *App) readInput(ctx context.Context, out chan<- KeyEvent) {
+func (a *App) onInputChunk(ctx context.Context, st *loopChannels, chunk []byte, ok bool) bool {
+	if !ok {
+		_ = a.applyKeys(ctx, st.decoder.FlushEscape(), st.isRaw)
+
+		return true
+	}
+
+	if a.applyKeys(ctx, st.decoder.Feed(chunk), st.isRaw) {
+		return true
+	}
+
+	if st.decoder.HasPending() {
+		st.escTimer.Reset(escapeFlushDelay)
+	} else {
+		st.escTimer.Stop()
+	}
+
+	return false
+}
+
+func (a *App) applyKeys(ctx context.Context, events []KeyEvent, isRaw bool) bool {
+	for _, kev := range events {
+		if a.HandleKey(ctx, kev) {
+			return true
+		}
+		a.draw(isRaw)
+	}
+
+	return false
+}
+
+func (a *App) redrawIfTimedSurface(isRaw bool) {
+	cur := a.state.CurrentBot()
+	if a.state.Focus != nil || (cur != nil && len(cur.Approvals) > 0) {
+		a.draw(isRaw)
+	}
+}
+
+func (a *App) readInput(ctx context.Context, out chan<- []byte) {
 	defer close(out)
 
 	buf := make([]byte, 256)
 	for {
 		n, err := a.in.Read(buf)
-		if n > 0 {
-			for _, ev := range ParseKeys(buf[:n]) {
-				select {
-				case out <- ev:
-				case <-ctx.Done():
-					return
-				}
-			}
+		if n > 0 && !sendRawChunk(ctx, out, buf[:n]) {
+			return
 		}
 		if err != nil {
 			return
 		}
+	}
+}
+
+func sendRawChunk(ctx context.Context, out chan<- []byte, data []byte) bool {
+	copied := append([]byte(nil), data...)
+	select {
+	case out <- copied:
+		return true
+	case <-ctx.Done():
+		return false
 	}
 }
 
@@ -182,58 +326,44 @@ func (a *App) HandleKey(ctx context.Context, ev KeyEvent) bool {
 	switch ev.Kind {
 	case KeyCtrlC, KeyCtrlD:
 		return true
-	case KeyCtrlB:
-		a.state.QuietMode = !a.state.QuietMode
-		if a.state.QuietMode {
-			a.state.Notice = "Quiet mode on: bot rail hidden for reduced visual clutter."
-		} else {
-			a.state.Notice = "Quiet mode off: bot rail shown."
-		}
-	case KeyCtrlF:
-		a.state.ShowFocusDock = !a.state.ShowFocusDock
-	case KeyCtrlT:
-		a.state.Theme = NextTheme(a.state.Theme)
-		a.state.Notice = "Switched calm palette to " + string(a.state.Theme) + "."
-	case KeyCtrlU:
-		a.state.Draft = nil
-	case KeyCtrlX:
-		a.stopCurrentTask(ctx)
-	case KeyAltUp:
-		a.state.SelectBot(a.state.Selected - 1)
-	case KeyAltDown:
-		a.state.SelectBot(a.state.Selected + 1)
-	case KeyPageUp:
-		a.state.ScrollFromEnd += 5
-	case KeyPageDown:
-		a.state.ScrollFromEnd = max(0, a.state.ScrollFromEnd-5)
-	case KeyAltAllow:
-		a.decideOpenCard(ctx, port.VerdictAllowOnce)
-	case KeyAltDeny:
-		a.decideOpenCard(ctx, port.VerdictDeny)
-	case KeyAltNext:
-		a.state.CompleteCurrentStep()
-	case KeyBackspace:
-		if len(a.state.Draft) > 0 {
-			a.state.Draft = a.state.Draft[:len(a.state.Draft)-1]
-		}
 	case KeyEnter:
 		return a.submitDraft(ctx)
 	case KeyRune:
 		a.state.Draft = append(a.state.Draft, ev.Rune)
-	case KeyEscape:
+	default:
+		if act, ok := keyActions[ev.Kind]; ok {
+			act(a, ctx)
+		}
 	}
 
 	return false
 }
 
+func (a *App) toggleQuietMode(_ context.Context) {
+	a.state.QuietMode = !a.state.QuietMode
+	if a.state.QuietMode {
+		a.state.Notice = "Quiet mode on: bot rail hidden for reduced visual clutter."
+	} else {
+		a.state.Notice = "Quiet mode off: bot rail shown."
+	}
+}
+
+func (a *App) cycleTheme(_ context.Context) {
+	a.state.Theme = NextTheme(a.state.Theme)
+	a.state.Notice = "Switched calm palette to " + string(a.state.Theme) + "."
+}
+
 func (a *App) submitDraft(ctx context.Context) bool {
 	text := strings.TrimSpace(string(a.state.Draft))
-	a.state.Draft = nil
 	if text == "" {
+		a.state.Draft = nil
+
 		return false
 	}
 
 	if strings.HasPrefix(text, "/") {
+		a.state.Draft = nil
+
 		return a.runSlashCommand(ctx, text)
 	}
 
@@ -246,14 +376,15 @@ func (a *App) submitDraft(ctx context.Context) bool {
 
 	taskID, err := a.client.PostMessage(ctx, cur.Bot.ID, text)
 	if err != nil {
-		a.state.Notice = "Could not send message: " + err.Error()
+		a.state.Notice = "Could not send message: " + SanitizeText(err.Error())
 
 		return false
 	}
 
+	a.state.Draft = nil
 	cur.Task = taskID
 	a.state.ScrollFromEnd = 0
-	a.state.Notice = "Message sent to " + cur.Bot.Name + "."
+	a.state.Notice = "Message sent to " + SanitizeText(cur.Bot.Name) + "."
 
 	return false
 }
@@ -262,47 +393,22 @@ func (a *App) runSlashCommand(ctx context.Context, raw string) bool {
 	cmd, arg, _ := strings.Cut(strings.TrimSpace(raw), " ")
 	arg = strings.TrimSpace(arg)
 
-	switch strings.ToLower(cmd) {
-	case "/quit", "/exit":
-		return true
-	case "/signout":
-		_ = a.client.SignOut(ctx)
-
-		return true
-	case "/help":
-		a.state.Notice = "Commands: /step <act>, /done, /clearsteps, /focus [min], /park <note>, /parked, /allow, /deny, /stop, /bot <n>, /new <name>, /theme [name], /quiet, /quit"
-	case "/quiet", "/calm":
-		a.state.QuietMode = !a.state.QuietMode
-	case "/theme":
-		a.switchTheme(arg)
-	case "/step":
-		a.addStep(arg)
-	case "/done", "/next":
-		a.state.CompleteCurrentStep()
-	case "/clearsteps":
-		a.state.Steps = nil
-		a.state.Notice = "Cleared Focus Dock micro-steps."
-	case "/focus":
-		a.state.StartFocus(time.Now(), arg)
-	case "/park", "/capture":
-		a.parkThought(arg)
-	case "/parked":
-		a.showParked()
-	case "/allow":
-		a.decideOpenCard(ctx, port.VerdictAllowOnce)
-	case "/deny":
-		a.decideOpenCard(ctx, port.VerdictDeny)
-	case "/stop":
-		a.stopCurrentTask(ctx)
-	case "/bot":
-		a.switchBotArg(arg)
-	case "/new":
-		a.createNewBot(ctx, arg)
-	default:
-		a.state.Notice = "Unknown command " + cmd + ". Type /help for options."
+	if handler, ok := slashCommands[strings.ToLower(cmd)]; ok {
+		return handler(a, ctx, arg)
 	}
 
+	a.state.Notice = "Unknown command " + SanitizeText(cmd) + ". Type /help for options."
+
 	return false
+}
+
+func (a *App) showHelp() {
+	a.state.Notice = "Commands: /step <act>, /done, /clearsteps, /focus [min], /park <note>, /parked, /allow, /deny, /stop, /bot <n>, /new <name>, /theme [name], /quiet, /quit"
+}
+
+func (a *App) clearSteps() {
+	a.state.Steps = nil
+	a.state.Notice = "Cleared Focus Dock micro-steps."
 }
 
 func (a *App) switchTheme(arg string) {
@@ -325,7 +431,7 @@ func (a *App) addStep(arg string) {
 		return
 	}
 
-	a.state.Steps = append(a.state.Steps, MicroStep{Text: arg})
+	a.state.Steps = append(a.state.Steps, MicroStep{Text: SanitizeText(arg)})
 	a.state.Notice = fmt.Sprintf("Added micro-step (%d total).", len(a.state.Steps))
 }
 
@@ -336,7 +442,7 @@ func (a *App) parkThought(arg string) {
 		return
 	}
 
-	a.state.ParkedThoughts = append(a.state.ParkedThoughts, arg)
+	a.state.ParkedThoughts = append(a.state.ParkedThoughts, SanitizeText(arg))
 	a.state.Notice = fmt.Sprintf("Parked safely (%d saved). Keep going with your current step.", len(a.state.ParkedThoughts))
 }
 
@@ -365,7 +471,7 @@ func (a *App) switchBotArg(arg string) {
 		}
 	}
 
-	a.state.Notice = "No bot matched " + arg + "."
+	a.state.Notice = "No bot matched " + SanitizeText(arg) + "."
 }
 
 func (a *App) createNewBot(ctx context.Context, name string) {
@@ -384,7 +490,7 @@ func (a *App) createNewBot(ctx context.Context, name string) {
 
 	created, err := a.client.CreateBot(ctx, name, models[0], "Support the person calmly with clear, concrete micro-steps.")
 	if err != nil {
-		a.state.Notice = "Cannot create bot: " + err.Error()
+		a.state.Notice = "Cannot create bot: " + SanitizeText(err.Error())
 
 		return
 	}
@@ -394,7 +500,7 @@ func (a *App) createNewBot(ctx context.Context, name string) {
 		a.switchBotArg(created.Name)
 		a.syncWatches(ctx)
 	}
-	a.state.Notice = "Created bot " + created.Name + "."
+	a.state.Notice = "Created bot " + SanitizeText(created.Name) + "."
 }
 
 func (a *App) decideOpenCard(ctx context.Context, verdict port.Verdict) {
@@ -407,12 +513,12 @@ func (a *App) decideOpenCard(ctx context.Context, verdict port.Verdict) {
 
 	card := cur.Approvals[0].Card
 	if err := a.client.DecideApproval(ctx, card.ID, verdict); err != nil {
-		a.state.Notice = "Decision failed: " + err.Error()
+		a.state.Notice = "Decision failed: " + SanitizeText(err.Error())
 
 		return
 	}
 
-	a.state.Notice = "Sent decision (" + string(verdict) + ") for " + string(card.Tool) + "."
+	a.state.Notice = "Sent decision (" + string(verdict) + ") for " + SanitizeText(string(card.Tool)) + "."
 }
 
 func (a *App) stopCurrentTask(ctx context.Context) {
@@ -424,42 +530,50 @@ func (a *App) stopCurrentTask(ctx context.Context) {
 	}
 
 	if err := a.client.StopTask(ctx, cur.Task); err != nil {
-		a.state.Notice = "Could not stop task: " + err.Error()
+		a.state.Notice = "Could not stop task: " + SanitizeText(err.Error())
 
 		return
 	}
 
-	a.state.Notice = "Requested stop for task on " + cur.Bot.Name + "."
+	a.state.Notice = "Requested stop for task on " + SanitizeText(cur.Bot.Name) + "."
 }
 
+const maxWatchedBots = 32
+
 func (a *App) syncWatches(ctx context.Context) {
+	for _, b := range a.state.Bots {
+		a.ensureBotWatch(ctx, b.Bot.ID, b.LastSeq)
+	}
+}
+
+func (a *App) ensureBotWatch(ctx context.Context, id port.BotID, lastSeq int64) {
 	a.watchMu.Lock()
 	defer a.watchMu.Unlock()
 
-	for _, b := range a.state.Bots {
-		id := b.Bot.ID
-		if _, exists := a.watched[id]; exists {
-			continue
-		}
-
-		wctx, cancel := context.WithCancel(ctx)
-		a.watched[id] = cancel
-		go a.watchLoop(wctx, id, b.LastSeq)
+	if _, exists := a.watched[id]; exists || len(a.watched) >= maxWatchedBots {
+		return
 	}
+
+	wctx, cancel := context.WithCancel(ctx)
+	a.watched[id] = cancel
+	a.watchWG.Go(func() { a.watchLoop(wctx, id, lastSeq) })
 }
 
 func (a *App) stopWatches() {
 	a.watchMu.Lock()
-	defer a.watchMu.Unlock()
-
 	for id, cancel := range a.watched {
 		cancel()
 		delete(a.watched, id)
 	}
+	a.watchMu.Unlock()
+	a.watchWG.Wait()
 }
 
 func (a *App) watchLoop(ctx context.Context, botID port.BotID, initialAfter int64) {
 	after := initialAfter
+	retryTimer := time.NewTimer(2 * time.Second)
+	retryTimer.Stop()
+	defer retryTimer.Stop()
 
 	for ctx.Err() == nil {
 		_ = a.client.WatchBotEvents(ctx, botID, after, func(env EventEnvelope) {
@@ -472,10 +586,11 @@ func (a *App) watchLoop(ctx context.Context, botID port.BotID, initialAfter int6
 			}
 		})
 
+		retryTimer.Reset(2 * time.Second)
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(2 * time.Second):
+		case <-retryTimer.C:
 		}
 	}
 }

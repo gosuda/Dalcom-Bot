@@ -3,6 +3,7 @@
 package tui
 
 import (
+	"bufio"
 	"os"
 	"os/signal"
 	"syscall"
@@ -31,6 +32,31 @@ func enableRawMode(fd int) (func(), bool) {
 	return func() {
 		_ = unix.IoctlSetTermios(fd, ioctlWriteTermios, orig)
 	}, true
+}
+
+func disableEcho(fd int) func() {
+	orig, err := unix.IoctlGetTermios(fd, ioctlReadTermios)
+	if err != nil {
+		return func() {}
+	}
+
+	noEcho := *orig
+	noEcho.Lflag &^= unix.ECHO
+	if unix.IoctlSetTermios(fd, ioctlWriteTermios, &noEcho) != nil {
+		return func() {}
+	}
+
+	return func() {
+		_ = unix.IoctlSetTermios(fd, ioctlWriteTermios, orig)
+	}
+}
+
+// ReadPassword reads one line from r with terminal echo disabled on fd.
+func ReadPassword(fd int, r *bufio.Reader) (string, error) {
+	restore := disableEcho(fd)
+	defer restore()
+
+	return readPasswordLine(r)
 }
 
 func termSize(fd int) (int, int) {

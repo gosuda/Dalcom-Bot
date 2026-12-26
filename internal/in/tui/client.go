@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -28,6 +29,10 @@ const (
 type Client struct {
 	baseURL    string
 	httpClient *http.Client
+	transport  http.RoundTripper
+	timeout    time.Duration
+
+	refreshMu sync.Mutex
 
 	mu sync.RWMutex
 	// +checklocks:mu
@@ -54,9 +59,41 @@ type EventEnvelope struct {
 	KindVersion int             `json:"kind_version"`
 	Time        time.Time       `json:"time"`
 	Payload     json.RawMessage `json:"payload"`
+	ReplyTo     string          `json:"reply_to"`
+	Code        string          `json:"code"`
+	Message     string          `json:"message"`
 }
 
-// NewClient constructs a Client targeting baseURL.
+type jsonRequest struct {
+	method string
+	path   string
+	in     any
+	out    any
+	auth   bool
+}
+
+type apiError struct {
+	Status  int
+	Code    string
+	Message string
+	Field   string
+}
+
+func (e *apiError) Error() string {
+	if e.Message != "" {
+		if e.Field != "" {
+			return fmt.Sprintf("%s (%s): %s", e.Code, e.Field, e.Message)
+		}
+
+		return fmt.Sprintf("%s: %s", e.Code, e.Message)
+	}
+
+	return fmt.Sprintf("server answered HTTP %d", e.Status)
+}
+
+// NewClient constructs a Client targeting baseURL. Plaintext http:// is
+// allowed only for loopback addresses so credentials and bearer tokens never
+// cross a network in cleartext.
 func NewClient(baseURL string, httpClient *http.Client) (*Client, error) {
 	trimmed := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	u, err := url.Parse(trimmed)
@@ -64,11 +101,46 @@ func NewClient(baseURL string, httpClient *http.Client) (*Client, error) {
 		return nil, errors.New("server URL must be an http:// or https:// origin")
 	}
 
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 20 * time.Second}
+	if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
+		return nil, errors.New("remote server URL must use https:// (http:// is allowed only for loopback)")
 	}
 
-	return &Client{baseURL: trimmed, httpClient: httpClient}, nil
+	hc, transport, timeout := resolveHTTPClient(httpClient)
+
+	return &Client{
+		baseURL:    trimmed,
+		httpClient: hc,
+		transport:  transport,
+		timeout:    timeout,
+	}, nil
+}
+
+func resolveHTTPClient(hc *http.Client) (*http.Client, http.RoundTripper, time.Duration) {
+	if hc == nil {
+		hc = &http.Client{Timeout: 20 * time.Second}
+	}
+
+	transport := hc.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+
+	timeout := hc.Timeout
+	if timeout <= 0 {
+		timeout = 20 * time.Second
+	}
+
+	return hc, transport, timeout
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+
+	addr, err := netip.ParseAddr(host)
+
+	return err == nil && addr.IsLoopback()
 }
 
 // SetAccessToken configures an existing bearer access token.
@@ -79,12 +151,28 @@ func (c *Client) SetAccessToken(token string) {
 	c.token = strings.TrimSpace(token)
 }
 
+// SetTokens configures both the bearer access token and refresh token.
+func (c *Client) SetTokens(accessToken, refreshToken string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.token = strings.TrimSpace(accessToken)
+	c.refresh = strings.TrimSpace(refreshToken)
+}
+
 // AccessToken returns the active bearer token.
 func (c *Client) AccessToken() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
 	return c.token
+}
+
+func (c *Client) tokens() (string, string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	return c.token, c.refresh
 }
 
 // SignIn authenticates with email and password against POST /v1/sessions.
@@ -94,15 +182,17 @@ func (c *Client) SignIn(ctx context.Context, email, password string) error {
 		RefreshToken string `json:"refresh_token"`
 	}
 
-	payload := map[string]string{"email": email, "password": password}
-	if err := c.doJSON(ctx, http.MethodPost, "/v1/sessions", payload, &out, false); err != nil {
+	err := c.doJSON(ctx, jsonRequest{
+		method: http.MethodPost,
+		path:   "/v1/sessions",
+		in:     map[string]string{"email": email, "password": password},
+		out:    &out,
+	})
+	if err != nil {
 		return err
 	}
 
-	c.mu.Lock()
-	c.token = out.AccessToken
-	c.refresh = out.RefreshToken
-	c.mu.Unlock()
+	c.SetTokens(out.AccessToken, out.RefreshToken)
 
 	return nil
 }
@@ -110,12 +200,12 @@ func (c *Client) SignIn(ctx context.Context, email, password string) error {
 // SignOut ends the current session on the server, clearing local tokens even if
 // the server cannot be reached.
 func (c *Client) SignOut(ctx context.Context) error {
-	err := c.doJSON(ctx, http.MethodDelete, "/v1/sessions/current", nil, nil, true)
-
-	c.mu.Lock()
-	c.token = ""
-	c.refresh = ""
-	c.mu.Unlock()
+	err := c.doJSON(ctx, jsonRequest{
+		method: http.MethodDelete,
+		path:   "/v1/sessions/current",
+		auth:   true,
+	})
+	c.SetTokens("", "")
 
 	return err
 }
@@ -123,7 +213,12 @@ func (c *Client) SignOut(ctx context.Context) error {
 // Me reads the signed-in account from GET /v1/me.
 func (c *Client) Me(ctx context.Context) (port.Account, error) {
 	var out port.Account
-	err := c.doJSON(ctx, http.MethodGet, "/v1/me", nil, &out, true)
+	err := c.doJSON(ctx, jsonRequest{
+		method: http.MethodGet,
+		path:   "/v1/me",
+		out:    &out,
+		auth:   true,
+	})
 
 	return out, err
 }
@@ -134,7 +229,13 @@ func (c *Client) ListBots(ctx context.Context) ([]BotItem, error) {
 		Bots []BotItem `json:"bots"`
 	}
 
-	if err := c.doJSON(ctx, http.MethodGet, "/v1/bots", nil, &out, true); err != nil {
+	err := c.doJSON(ctx, jsonRequest{
+		method: http.MethodGet,
+		path:   "/v1/bots",
+		out:    &out,
+		auth:   true,
+	})
+	if err != nil {
 		return nil, err
 	}
 
@@ -149,7 +250,13 @@ func (c *Client) ListModels(ctx context.Context) ([]port.ModelRef, error) {
 		} `json:"models"`
 	}
 
-	if err := c.doJSON(ctx, http.MethodGet, "/v1/models", nil, &out, true); err != nil {
+	err := c.doJSON(ctx, jsonRequest{
+		method: http.MethodGet,
+		path:   "/v1/models",
+		out:    &out,
+		auth:   true,
+	})
+	if err != nil {
 		return nil, err
 	}
 
@@ -170,7 +277,13 @@ func (c *Client) CreateBot(ctx context.Context, name string, model port.ModelRef
 		"model":        model,
 		"instructions": instructions,
 	}
-	err := c.doJSON(ctx, http.MethodPost, "/v1/bots", body, &out, true)
+	err := c.doJSON(ctx, jsonRequest{
+		method: http.MethodPost,
+		path:   "/v1/bots",
+		in:     body,
+		out:    &out,
+		auth:   true,
+	})
 
 	return out, err
 }
@@ -181,25 +294,34 @@ func (c *Client) PostMessage(ctx context.Context, botID port.BotID, text string)
 		Task port.TaskID `json:"task_id"`
 	}
 
-	path := "/v1/bots/" + url.PathEscape(string(botID)) + "/messages"
-	err := c.doJSON(ctx, http.MethodPost, path, map[string]string{"text": text}, &out, true)
+	err := c.doJSON(ctx, jsonRequest{
+		method: http.MethodPost,
+		path:   "/v1/bots/" + url.PathEscape(string(botID)) + "/messages",
+		in:     map[string]string{"text": text},
+		out:    &out,
+		auth:   true,
+	})
 
 	return out.Task, err
 }
 
 // StopTask stops taskID via POST /v1/tasks/{id}/stop.
 func (c *Client) StopTask(ctx context.Context, taskID port.TaskID) error {
-	path := "/v1/tasks/" + url.PathEscape(string(taskID)) + "/stop"
-
-	return c.doJSON(ctx, http.MethodPost, path, nil, nil, true)
+	return c.doJSON(ctx, jsonRequest{
+		method: http.MethodPost,
+		path:   "/v1/tasks/" + url.PathEscape(string(taskID)) + "/stop",
+		auth:   true,
+	})
 }
 
 // DecideApproval submits verdict on approvalID via POST /v1/approvals/{id}/decision.
 func (c *Client) DecideApproval(ctx context.Context, approvalID port.ApprovalID, verdict port.Verdict) error {
-	path := "/v1/approvals/" + url.PathEscape(string(approvalID)) + "/decision"
-	body := map[string]any{"verdict": verdict, "scope": nil}
-
-	return c.doJSON(ctx, http.MethodPost, path, body, nil, true)
+	return c.doJSON(ctx, jsonRequest{
+		method: http.MethodPost,
+		path:   "/v1/approvals/" + url.PathEscape(string(approvalID)) + "/decision",
+		in:     map[string]any{"verdict": verdict, "scope": nil},
+		auth:   true,
+	})
 }
 
 // WatchBotEvents streams events of botID after seq over WebSocket.
@@ -209,22 +331,16 @@ func (c *Client) WatchBotEvents(ctx context.Context, botID port.BotID, after int
 		return err
 	}
 
-	headers := http.Header{"Dalbang-Api": {apiVersionHeader}}
-	conn, resp, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
-		HTTPClient: c.httpClient,
-		HTTPHeader: headers,
-	})
-	if resp != nil && resp.Body != nil {
-		_ = resp.Body.Close()
-	}
+	conn, err := c.dialBotSocket(ctx, wsURL)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = conn.CloseNow() }()
 
+	sentToken := c.AccessToken()
 	authPayload, err := json.Marshal(map[string]string{
 		"type":         "auth",
-		"access_token": c.AccessToken(),
+		"access_token": sentToken,
 	})
 	if err != nil {
 		return err
@@ -234,6 +350,27 @@ func (c *Client) WatchBotEvents(ctx context.Context, botID port.BotID, after int
 		return err
 	}
 
+	return c.consumeWatchFrames(ctx, conn, sentToken, onEvent)
+}
+
+func (c *Client) dialBotSocket(ctx context.Context, wsURL string) (*websocket.Conn, error) {
+	conn, resp, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPClient: c.httpClient,
+		HTTPHeader: http.Header{"Dalbang-Api": {apiVersionHeader}},
+	})
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	conn.SetReadLimit(maxResponseBytes)
+
+	return conn, nil
+}
+
+func (c *Client) consumeWatchFrames(ctx context.Context, conn *websocket.Conn, sentToken string, onEvent func(EventEnvelope)) error {
 	for {
 		_, raw, err := conn.Read(ctx)
 		if err != nil {
@@ -246,13 +383,25 @@ func (c *Client) WatchBotEvents(ctx context.Context, botID port.BotID, after int
 		}
 
 		if env.Type == "error" {
-			return errors.New("event stream closed by server")
+			return c.handleSocketError(ctx, sentToken, env)
 		}
 
 		if env.Type == "event" {
 			onEvent(env)
 		}
 	}
+}
+
+func (c *Client) handleSocketError(ctx context.Context, sentToken string, env EventEnvelope) error {
+	if env.ReplyTo == "auth" && (env.Code == "expired" || env.Code == "unauthenticated") {
+		_, _ = c.refreshAccessToken(ctx, sentToken)
+	}
+
+	if env.Message != "" {
+		return fmt.Errorf("event stream error (%s): %s", env.Code, env.Message)
+	}
+
+	return errors.New("event stream closed by server")
 }
 
 func (c *Client) wsEventsURL(botID port.BotID, after int64) (string, error) {
@@ -277,54 +426,124 @@ func (c *Client) wsEventsURL(botID port.BotID, after int64) (string, error) {
 	return u.String(), nil
 }
 
-func (c *Client) doJSON(ctx context.Context, method, path string, in, out any, auth bool) error {
-	var bodyReader io.Reader
-	if in != nil {
-		raw, err := json.Marshal(in)
-		if err != nil {
-			return err
-		}
-
-		bodyReader = bytes.NewReader(raw)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bodyReader)
-	if err != nil {
+func (c *Client) doJSON(ctx context.Context, jr jsonRequest) error {
+	sentToken, err := c.sendJSONOnce(ctx, jr)
+	if err == nil || !jr.auth || !isRefreshableAuthError(err) {
 		return err
 	}
 
-	req.Header.Set("Dalbang-Api", apiVersionHeader)
-	if in != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if auth {
-		if tok := c.AccessToken(); tok != "" {
-			req.Header.Set("Authorization", "Bearer "+tok)
-		}
+	refreshed, refreshErr := c.refreshAccessToken(ctx, sentToken)
+	if refreshErr != nil || !refreshed {
+		return err
 	}
 
-	resp, err := c.httpClient.Do(req)
+	_, retryErr := c.sendJSONOnce(ctx, jr)
+
+	return retryErr
+}
+
+func isRefreshableAuthError(err error) bool {
+	var ae *apiError
+
+	return errors.As(err, &ae) && (ae.Code == "expired" || ae.Code == "unauthenticated")
+}
+
+func (c *Client) refreshAccessToken(ctx context.Context, failedToken string) (bool, error) {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+
+	curToken, refreshTok := c.tokens()
+	if curToken != "" && curToken != failedToken {
+		return true, nil
+	}
+
+	if refreshTok == "" {
+		return false, nil
+	}
+
+	var out struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+	}
+
+	_, err := c.sendJSONOnce(ctx, jsonRequest{
+		method: http.MethodPost,
+		path:   "/v1/sessions/refresh",
+		in:     map[string]string{"refresh_token": refreshTok},
+		out:    &out,
+	})
 	if err != nil {
-		return err
+		return false, err
+	}
+
+	c.SetTokens(out.AccessToken, out.RefreshToken)
+
+	return true, nil
+}
+
+func (c *Client) sendJSONOnce(ctx context.Context, jr jsonRequest) (string, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+
+	req, sentToken, err := c.buildHTTPRequest(reqCtx, jr)
+	if err != nil {
+		return "", err
+	}
+
+	resp, err := c.transport.RoundTrip(req)
+	if err != nil {
+		return sentToken, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
-		return err
+		return sentToken, err
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return decodeAPIError(resp.StatusCode, data)
+		return sentToken, decodeAPIError(resp.StatusCode, data)
 	}
 
-	if out != nil && len(data) > 0 {
-		if err := json.Unmarshal(data, out); err != nil {
-			return fmt.Errorf("decode %s %s: %w", method, path, err)
+	if jr.out != nil && len(data) > 0 {
+		if err := json.Unmarshal(data, jr.out); err != nil {
+			return sentToken, fmt.Errorf("decode %s %s: %w", jr.method, jr.path, err)
 		}
 	}
 
-	return nil
+	return sentToken, nil
+}
+
+func (c *Client) buildHTTPRequest(ctx context.Context, jr jsonRequest) (*http.Request, string, error) {
+	var bodyReader io.Reader
+	if jr.in != nil {
+		raw, err := json.Marshal(jr.in)
+		if err != nil {
+			return nil, "", err
+		}
+
+		bodyReader = bytes.NewReader(raw)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, jr.method, c.baseURL+jr.path, bodyReader)
+	if err != nil {
+		return nil, "", err
+	}
+
+	req.Header.Set("Dalbang-Api", apiVersionHeader)
+	if jr.in != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	var sentToken string
+	if jr.auth {
+		sentToken = c.AccessToken()
+		if sentToken != "" {
+			req.Header.Set("Authorization", "Bearer "+sentToken)
+		}
+	}
+
+	return req, sentToken, nil
 }
 
 func decodeAPIError(status int, data []byte) error {
@@ -334,13 +553,14 @@ func decodeAPIError(status int, data []byte) error {
 		Field   string `json:"field"`
 	}
 
-	if json.Unmarshal(data, &errBody) == nil && errBody.Message != "" {
-		if errBody.Field != "" {
-			return fmt.Errorf("%s (%s): %s", errBody.Code, errBody.Field, errBody.Message)
+	if json.Unmarshal(data, &errBody) == nil && (errBody.Message != "" || errBody.Code != "") {
+		return &apiError{
+			Status:  status,
+			Code:    errBody.Code,
+			Message: errBody.Message,
+			Field:   errBody.Field,
 		}
-
-		return fmt.Errorf("%s: %s", errBody.Code, errBody.Message)
 	}
 
-	return fmt.Errorf("server answered HTTP %d", status)
+	return &apiError{Status: status}
 }

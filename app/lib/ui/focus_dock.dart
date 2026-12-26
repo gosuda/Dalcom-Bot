@@ -148,9 +148,7 @@ class _FocusDockState extends State<FocusDock> {
           OutlinedButton(
             onPressed: () {
               final goal = _stepInput.text.trim();
-              widget.askBotBreakdown(
-                goal.isEmpty ? 'my current task' : goal,
-              );
+              widget.askBotBreakdown(goal.isEmpty ? 'my current task' : goal);
               _stepInput.clear();
             },
             child: const Text('Break down'),
