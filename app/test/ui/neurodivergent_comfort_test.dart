@@ -114,23 +114,24 @@ void main() {
     final api = FakeApi()..botList = [scout];
     final h = ShellHarness(tester, api, FakeNotifier());
     await h.open();
+    await h.select('Scout');
 
     await tester.enterText(
       find.widgetWithText(TextField, 'Message'),
       'Keep my half-written message safe',
     );
     await tester.tap(find.byTooltip('Focus & micro-steps'));
-    await tester.pumpAndSettle();
+    await tester.pump();
 
     await tester.enterText(
       find.widgetWithText(TextField, 'First tiny step (or goal to break down)'),
       'Finish Q4 summary',
     );
     await tester.tap(find.text('Break down'));
-    await tester.pumpAndSettle();
+    await tester.pump();
 
     expect(find.text('Keep my half-written message safe'), findsOneWidget);
-    expect(api.posted.single.$2, contains('Finish Q4 summary'));
+    expect(api.posted.single, contains('Finish Q4 summary'));
     await h.close();
   });
 
