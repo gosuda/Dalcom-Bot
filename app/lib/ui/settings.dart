@@ -4,10 +4,12 @@ import 'package:material_ui/material_ui.dart';
 
 import '../api/api.dart';
 import '../state/browser.dart';
+import '../state/comfort.dart';
 import '../state/notifier.dart';
 import '../state/sso.dart';
 import 'approval_card.dart';
 import 'email_settings.dart';
+import 'theme.dart';
 
 /// SettingsScreen shows this month's usage, the approval rules, the link to
 /// the team's sign-in provider, and the device's notifications.
@@ -273,19 +275,29 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 'Tell me when a bot needs me while its chat is not open.',
               ),
               value: _notifying ?? false,
-              onChanged: (_notifying ?? false)
-                  ? null
-                  : (_) async {
-                      final on = await notifier.enable();
-                      if (mounted) {
-                        setState(() => _notifying = on);
-                      }
-                    },
+              onChanged: (wantOn) async {
+                if (!wantOn) {
+                  notifier.disable();
+                  if (mounted) {
+                    setState(() => _notifying = false);
+                  }
+                  return;
+                }
+                final on = await notifier.enable();
+                if (mounted) {
+                  setState(() => _notifying = on);
+                }
+              },
             ),
           FutureBuilder(
             future: _status,
             builder: (context, snapshot) => _pushSwitch(snapshot),
           ),
+          if (ComfortScope.maybeOf(context) case final comfort?) ...[
+            const SizedBox(height: 24),
+            _ComfortSection(comfort: comfort),
+          ],
+          const SizedBox(height: 12),
           ListTile(
             leading: const Icon(Icons.logout),
             title: const Text('Sign out'),
@@ -428,4 +440,100 @@ class _UsageView extends StatelessWidget {
       ],
     );
   }
+}
+
+class _ComfortSection extends StatelessWidget {
+  const _ComfortSection({required this.comfort});
+
+  final ComfortPreferences comfort;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: comfort,
+    builder: (context, _) {
+      final textTheme = Theme.of(context).textTheme;
+      final pct = (comfort.textScale * 100).round();
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('Sensory & focus comfort', style: textTheme.titleLarge),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final pal in CalmPalette.values)
+                ChoiceChip(
+                  label: Text(pal.label),
+                  selected: comfort.palette == pal,
+                  onSelected: (_) => comfort.setPalette(pal),
+                ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          SwitchListTile(
+            title: const Text('Calm approval timers'),
+            subtitle: const Text(
+              'Show gentle expiry windows without a ticking second countdown.',
+            ),
+            value: comfort.calmTimers,
+            onChanged: comfort.setCalmTimers,
+          ),
+          SwitchListTile(
+            title: const Text('Spacious reading layout'),
+            subtitle: const Text(
+              'Wider line spacing and roomier fields for easier tracking.',
+            ),
+            value: comfort.spaciousReading,
+            onChanged: comfort.setSpaciousReading,
+          ),
+          SwitchListTile(
+            title: const Text('Quiet focus mode'),
+            subtitle: const Text(
+              'Collapse the desktop bot sidebar so one conversation has focus.',
+            ),
+            value: comfort.quietMode,
+            onChanged: comfort.setQuietMode,
+          ),
+          SwitchListTile(
+            title: const Text('Press Enter to send'),
+            subtitle: const Text(
+              'Send on Enter and add a line break with Shift+Enter.',
+            ),
+            value: comfort.enterToSend,
+            onChanged: comfort.setEnterToSend,
+          ),
+          ListTile(
+            title: Text('Reading size ($pct%)'),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                IconButton(
+                  tooltip: 'Smaller text',
+                  icon: const Icon(Icons.remove_circle_outline),
+                  onPressed: comfort.textScale <= 0.9
+                      ? null
+                      : () => comfort.setTextScale(comfort.textScale - 0.05),
+                ),
+                IconButton(
+                  tooltip: 'Reset text size',
+                  icon: const Icon(Icons.refresh),
+                  onPressed: comfort.textScale == 1.0
+                      ? null
+                      : () => comfort.setTextScale(1.0),
+                ),
+                IconButton(
+                  tooltip: 'Larger text',
+                  icon: const Icon(Icons.add_circle_outline),
+                  onPressed: comfort.textScale >= 1.4
+                      ? null
+                      : () => comfort.setTextScale(comfort.textScale + 0.05),
+                ),
+              ],
+            ),
+          ),
+        ],
+      );
+    },
+  );
 }

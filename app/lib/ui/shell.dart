@@ -26,6 +26,7 @@ import 'sidebar.dart';
 import 'skills.dart';
 import 'team.dart';
 import 'team_bots.dart';
+import 'theme.dart';
 import 'vault.dart';
 
 /// The width from which the sidebar, the chat and the live-view panel sit
@@ -93,6 +94,7 @@ class _ShellState extends State<Shell> {
   final _pages = <Route<void>>{};
   late final StreamSubscription<String> _signInNotices;
   var _panel = false;
+  var _hideRail = false;
 
   @override
   void initState() {
@@ -234,9 +236,11 @@ class _ShellState extends State<Shell> {
           _open(place);
         },
       );
+      final comfort = ComfortScope.maybeOf(context);
       return ListenableBuilder(
-        listenable: _workspace,
+        listenable: Listenable.merge([_workspace, ?comfort]),
         builder: (context, _) {
+          final railCollapsed = _hideRail || (comfort?.quietMode ?? false);
           final feed = _workspace.selected;
           final chatView = feed == null
               ? const Center(child: Text('Choose a bot to chat with.'))
@@ -249,6 +253,24 @@ class _ShellState extends State<Shell> {
                 );
           return Scaffold(
             appBar: AppBar(
+              leading: wide
+                  ? IconButton(
+                      tooltip: railCollapsed ? 'Show sidebar' : 'Hide sidebar',
+                      icon: Icon(
+                        railCollapsed
+                            ? Icons.menu_open
+                            : Icons.view_sidebar_outlined,
+                      ),
+                      onPressed: () {
+                        if (comfort != null && comfort.quietMode) {
+                          comfort.setQuietMode(false);
+                          setState(() => _hideRail = false);
+                        } else {
+                          setState(() => _hideRail = !_hideRail);
+                        }
+                      },
+                    )
+                  : null,
               title: Text(feed?.bot.name ?? 'dalbang'),
               actions: [
                 if (feed != null) ...[
@@ -301,8 +323,10 @@ class _ShellState extends State<Shell> {
                 ? Row(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      SizedBox(width: 300, child: sidebar(inDrawer: false)),
-                      const VerticalDivider(width: 1),
+                      if (!railCollapsed) ...[
+                        SizedBox(width: 300, child: sidebar(inDrawer: false)),
+                        const VerticalDivider(width: 1),
+                      ],
                       Expanded(child: chatView),
                       if (_panel) ...[
                         const VerticalDivider(width: 1),
