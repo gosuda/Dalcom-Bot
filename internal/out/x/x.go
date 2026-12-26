@@ -63,7 +63,14 @@ const (
 	// accessLifetime is how long an access token works when X's answer names
 	// no time: two hours, as X's OAuth 2.0 guide says.
 	accessLifetime = 2 * time.Hour
+	// maxKeptRefreshes bounds how many rotated refresh tokens Issued keeps for
+	// the scrubber.
+	maxKeptRefreshes = 64
 )
+
+type refreshHistoryStore interface {
+	AllRefreshTokens(ctx context.Context) ([]port.Secret, error)
+}
 
 // TokenStore keeps the refresh token the deployment's account posts with,
 // sealed. When a trade gives a new one, the old one may no longer work, so
@@ -108,11 +115,11 @@ type Client struct {
 	// inside a transaction, from waiting on a trade, which holds refreshing
 	// across its call to X.
 	issuing sync.Mutex
-	// refresh is the account's refresh token as X last gave it, or as the
-	// store held it when the client began.
+	// refreshes are the account's current refresh token and the recent ones X
+	// rotated away from, kept so the scrubber masks any that X echoes back.
 	//
 	// +checklocks:issuing
-	refresh port.Secret
+	refreshes []port.Secret
 	// access are the access tokens X gave that may still work.
 	//
 	// +checklocks:issuing
@@ -145,6 +152,16 @@ func New(cfg Config, transport http.RoundTripper) (*Client, error) {
 
 	c.holdRefresh(stored)
 
+	if history, ok := cfg.Tokens.(refreshHistoryStore); ok {
+		if all, err := history.AllRefreshTokens(context.Background()); err == nil {
+			for _, tok := range all {
+				if tok.Maskable() {
+					c.holdRefresh(tok)
+				}
+			}
+		}
+	}
+
 	return c, nil
 }
 
@@ -168,10 +185,8 @@ func (c *Client) Issued() []port.Secret {
 	now := time.Now()
 	c.access = slices.DeleteFunc(c.access, func(a accessToken) bool { return !now.Before(a.until) })
 
-	held := make([]port.Secret, 0, 1+len(c.access))
-	if !c.refresh.IsZero() {
-		held = append(held, c.refresh)
-	}
+	held := make([]port.Secret, 0, len(c.refreshes)+len(c.access))
+	held = append(held, c.refreshes...)
 
 	for _, a := range c.access {
 		held = append(held, a.token)
@@ -180,13 +195,23 @@ func (c *Client) Issued() []port.Secret {
 	return held
 }
 
-// holdRefresh makes t the account's refresh token that Issued lists, in
-// place of the one before it, which X has spent.
+// holdRefresh records t among the account's refresh tokens that Issued lists,
+// keeping up to maxKeptRefreshes newest distinct tokens so rotated tokens stay
+// masked by the scrubber.
 func (c *Client) holdRefresh(t port.Secret) {
+	if t.IsZero() {
+		return
+	}
+
 	c.issuing.Lock()
 	defer c.issuing.Unlock()
 
-	c.refresh = t
+	c.refreshes = slices.DeleteFunc(c.refreshes, t.Equal)
+	c.refreshes = slices.Insert(c.refreshes, 0, t)
+
+	if len(c.refreshes) > maxKeptRefreshes {
+		c.refreshes = c.refreshes[:maxKeptRefreshes]
+	}
 }
 
 // holdAccess has Issued list got's access token until it stops working.
