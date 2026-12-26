@@ -1,11 +1,13 @@
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../api/api.dart';
 import '../state/bot_feed.dart';
+import '../state/comfort.dart';
 import '../state/surfaces.dart';
 import '../state/voice_session.dart';
 import '../state/workspace.dart';
@@ -14,7 +16,9 @@ import '../voice/pcm.dart';
 import 'act.dart';
 import 'approval_card.dart';
 import 'mcp_question.dart';
+import 'focus_dock.dart';
 import 'secure_form.dart';
+import 'theme.dart';
 import 'voice.dart';
 
 /// What a recording made in the composer becomes: words in the draft, or a
@@ -46,7 +50,10 @@ class ChatView extends StatefulWidget {
 
 class _ChatViewState extends State<ChatView> {
   final _draft = TextEditingController();
+  late final ComfortPreferences _localComfort = ComfortPreferences();
   var _sending = false;
+  var _showFocusDock = false;
+  var _bannersCompacted = false;
 
   /// The voice conversation open over the chat, if any.
   VoiceSession? _talk;
@@ -75,6 +82,7 @@ class _ChatViewState extends State<ChatView> {
     _talk?.dispose();
     unawaited(_heard?.cancel());
     unawaited(_microphone?.dispose());
+    _localComfort.dispose();
     _draft.dispose();
     super.dispose();
   }
@@ -279,8 +287,35 @@ class _ChatViewState extends State<ChatView> {
           children: [
             if (feed.ended case final ended?)
               _BannerView(ChatBanner(_endText(ended), error: true)),
-            for (final banner in banners)
-              _BannerView(banner, buttons: _buttons(banner.action)),
+            if (banners.length >= 2)
+              Align(
+                alignment: Alignment.centerRight,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  child: TextButton.icon(
+                    onPressed: () => setState(
+                      () => _bannersCompacted = !_bannersCompacted,
+                    ),
+                    icon: Icon(
+                      _bannersCompacted ? Icons.unfold_more : Icons.unfold_less,
+                      size: 18,
+                    ),
+                    label: Text(
+                      _bannersCompacted
+                          ? 'Show all ${banners.length} notices'
+                          : 'Compact ${banners.length} notices',
+                    ),
+                  ),
+                ),
+              ),
+            if (!_bannersCompacted)
+              for (final banner in banners)
+                _BannerView(banner, buttons: _buttons(banner.action))
+            else if (banners.isNotEmpty)
+              _BannerView(
+                banners.first,
+                buttons: _buttons(banners.first.action),
+              ),
             if (_talk case final talk?)
               VoicePanel(
                 session: talk,
@@ -316,7 +351,27 @@ class _ChatViewState extends State<ChatView> {
                 ],
               ),
             ),
-            _composer(workspace.server),
+            if (_showFocusDock)
+              FocusDock(
+                comfort: ComfortScope.maybeOf(context) ?? _localComfort,
+                askBotBreakdown: (goal) {
+                  _draft.text =
+                      'Please break down "$goal" into 3 to 5 tiny, '
+                      'low-pressure micro-steps using plan_micro_steps.';
+                  unawaited(_send());
+                },
+                sendParkedThought: (thought) {
+                  final existing = _draft.text.trimRight();
+                  _draft.text = existing.isEmpty
+                      ? thought
+                      : '$existing\n$thought';
+                },
+                onClose: () => setState(() => _showFocusDock = false),
+              ),
+            _composer(
+              workspace.server,
+              ComfortScope.maybeOf(context) ?? _localComfort,
+            ),
           ],
         );
       },
@@ -370,13 +425,56 @@ class _ChatViewState extends State<ChatView> {
     };
   }
 
-  Widget _composer(ServerStatus? server) {
+  List<FocusMicroStep> _latestAssistantSteps() {
+    for (final entry in widget.feed.entries.reversed) {
+      if (entry case ChatMessage(
+        posted: MessagePosted(from: Speaker.assistant, :final text),
+      )) {
+        final steps = extractMicroStepsFromMarkdown(text);
+        if (steps.isNotEmpty) {
+          return steps;
+        }
+      }
+    }
+    return const [];
+  }
+
+  Widget _composer(ServerStatus? server, ComfortPreferences comfort) {
     final refused = _refused;
+    final offeredSteps = comfort.steps.isEmpty
+        ? _latestAssistantSteps()
+        : const <FocusMicroStep>[];
+    final shortcuts = <ShortcutActivator, VoidCallback>{
+      const SingleActivator(LogicalKeyboardKey.enter, control: true): () =>
+          unawaited(_send()),
+      const SingleActivator(LogicalKeyboardKey.enter, meta: true): () =>
+          unawaited(_send()),
+      if (comfort.enterToSend)
+        const SingleActivator(LogicalKeyboardKey.enter): () =>
+            unawaited(_send()),
+    };
     return Padding(
       padding: const EdgeInsets.all(12),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          if (offeredSteps.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: ActionChip(
+                  avatar: const Icon(Icons.checklist, size: 18),
+                  label: Text(
+                    'Load ${offeredSteps.length} micro-steps into Focus Dock',
+                  ),
+                  onPressed: () {
+                    comfort.replaceSteps(offeredSteps);
+                    setState(() => _showFocusDock = true);
+                  },
+                ),
+              ),
+            ),
           if (refused != null)
             _BannerView(
               ChatBanner(refused.message, error: true),
@@ -389,12 +487,21 @@ class _ChatViewState extends State<ChatView> {
             ),
           Row(
             children: [
+              IconButton(
+                tooltip: 'Focus & micro-steps',
+                icon: Icon(_showFocusDock ? Icons.spa : Icons.spa_outlined),
+                onPressed: () =>
+                    setState(() => _showFocusDock = !_showFocusDock),
+              ),
               Expanded(
-                child: TextField(
-                  controller: _draft,
-                  minLines: 1,
-                  maxLines: 6,
-                  decoration: const InputDecoration(labelText: 'Message'),
+                child: CallbackShortcuts(
+                  bindings: shortcuts,
+                  child: TextField(
+                    controller: _draft,
+                    minLines: 1,
+                    maxLines: 6,
+                    decoration: const InputDecoration(labelText: 'Message'),
+                  ),
                 ),
               ),
               ..._voiceButtons(server),

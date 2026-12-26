@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import '../api/api.dart';
 import '../state/bot_feed.dart';
 import '../state/surfaces.dart';
+import 'theme.dart';
 
 /// ApprovalCard shows a tool call that waits for a person's consent: what it
 /// does, where, the vault item it would use, Auto Review's verdict, why the
@@ -37,17 +38,36 @@ class _ApprovalCardState extends State<ApprovalCard> {
   /// A failure that leaves the card open.
   String? _failure;
 
+  var _calm = false;
+
   @override
-  void initState() {
-    super.initState();
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final calm =
+        (ComfortScope.maybeOf(context)?.calmTimers ?? false) ||
+        MediaQuery.disableAnimationsOf(context);
+    if (_tick == null || calm != _calm) {
+      _calm = calm;
+      _scheduleTimer();
+    }
+  }
+
+  void _scheduleTimer() {
+    _tick?.cancel();
+    _tick = null;
     if (widget.card.request.expiresAt == null) {
       return;
     }
-    _tick = Timer.periodic(const Duration(seconds: 1), (_) {
+    final period = _calm
+        ? const Duration(minutes: 1)
+        : const Duration(seconds: 1);
+    _tick = Timer.periodic(period, (_) {
       if (timeLeft(widget.card.request.expiresAt)! <= Duration.zero) {
         _tick?.cancel();
       }
-      setState(() {});
+      if (mounted) {
+        setState(() {});
+      }
     });
   }
 
@@ -122,7 +142,7 @@ class _ApprovalCardState extends State<ApprovalCard> {
               ),
             const SizedBox(height: 8),
             Text(
-              _stateText(card, left: left, busy: _busy),
+              _stateText(card, left: left, busy: _busy, calm: _calm),
               style: theme.textTheme.labelLarge,
             ),
             if (open && _failure != null) Text(_failure!),
@@ -177,6 +197,7 @@ class _ApprovalCardState extends State<ApprovalCard> {
     CardEntry card, {
     required Duration? left,
     required bool busy,
+    bool calm = false,
   }) {
     final here = card.decidedHere;
     if (card.deniedByVoice) {
@@ -204,6 +225,9 @@ class _ApprovalCardState extends State<ApprovalCard> {
       (null, null) when here => 'Your decision was sent',
       (null, null) when left == null => 'Waiting for your decision',
       (null, null) when left! <= Duration.zero => 'Expiring…',
+      (null, null) when calm =>
+        'Open for about ${(left!.inSeconds / 60).ceil().clamp(1, 999)} min · '
+            'take your time',
       (null, null) => '${clockText(left!)} left to decide',
     };
   }

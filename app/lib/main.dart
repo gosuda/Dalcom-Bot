@@ -8,6 +8,7 @@ import 'native/device.dart';
 import 'native/links.dart';
 import 'native/native_sign_in.dart';
 import 'state/browser.dart';
+import 'state/comfort.dart';
 import 'state/device_marks.dart';
 import 'state/last_server.dart';
 import 'state/mcp_returns.dart';
@@ -19,11 +20,14 @@ import 'ui/email_confirmation.dart';
 import 'ui/local_files.dart';
 import 'ui/shell.dart';
 import 'ui/sign_in.dart';
+import 'ui/theme.dart';
 import 'voice/devices.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final device = await platformDevice();
+  final comfort = ComfortPreferences();
+  unawaited(comfort.load());
   final lastServer = device.page == null ? await LastServer.load() : null;
   final gateway = HttpGateway(
     keep: device.sessions,
@@ -70,6 +74,7 @@ Future<void> main() async {
       returns: platformMcpReturns(),
       mcpStarts: platformMcpStarts(),
       xStarts: platformXStarts(),
+      comfort: comfort,
     ),
   );
 }
@@ -97,6 +102,7 @@ class DalbangApp extends StatefulWidget {
     this.restoring,
     this.mcpStarts,
     this.xStarts,
+    this.comfort,
   });
 
   final Gateway gateway;
@@ -144,12 +150,17 @@ class DalbangApp extends StatefulWidget {
   /// app shows no sign-in until it ends.
   final Future<(Uri, Api)?>? restoring;
 
+  /// Sensory, theme and focus comfort settings kept on this device.
+  final ComfortPreferences? comfort;
+
   @override
   State<DalbangApp> createState() => _DalbangAppState();
 }
 
 class _DalbangAppState extends State<DalbangApp> {
   final _navigator = GlobalKey<NavigatorState>();
+  late final ComfortPreferences _comfort =
+      widget.comfort ?? ComfortPreferences();
   late final StreamSubscription<Uri> _links;
 
   /// What the page's query asks of an app sign-in; null for any other page.
@@ -204,40 +215,88 @@ class _DalbangAppState extends State<DalbangApp> {
   }
 
   @override
-  Widget build(BuildContext context) => MaterialApp(
-    navigatorKey: _navigator,
-    title: 'dalbang',
-    theme: ThemeData(colorSchemeSeed: Colors.indigo),
-    home: switch (_appSignIn) {
-      null when _emailToken != null => EmailConfirmationScreen(
+  Widget build(BuildContext context) => ComfortScope(
+    comfort: _comfort,
+    child: ListenableBuilder(
+      listenable: _comfort,
+      builder: (context, _) => MaterialApp(
+        navigatorKey: _navigator,
+        title: 'dalbang',
+        themeMode: themeModeFor(_comfort.palette),
+        theme: buildCalmTheme(
+          palette: _comfort.palette,
+          brightness: Brightness.light,
+          spacious: _comfort.spaciousReading,
+        ),
+        darkTheme: buildCalmTheme(
+          palette: _comfort.palette,
+          brightness: Brightness.dark,
+          spacious: _comfort.spaciousReading,
+        ),
+        highContrastTheme: buildCalmTheme(
+          palette: _comfort.palette,
+          brightness: Brightness.light,
+          spacious: _comfort.spaciousReading,
+          highContrast: true,
+        ),
+        highContrastDarkTheme: buildCalmTheme(
+          palette: _comfort.palette,
+          brightness: Brightness.dark,
+          spacious: _comfort.spaciousReading,
+          highContrast: true,
+        ),
+        builder: (context, child) {
+          if (_comfort.textScale == 1.0 || child == null) {
+            return child ?? const SizedBox.shrink();
+          }
+          return MediaQuery(
+            data: MediaQuery.of(context).copyWith(
+              textScaler: TextScaler.linear(_comfort.textScale),
+            ),
+            child: child,
+          );
+        },
+        home: _buildHome(),
+      ),
+    ),
+  );
+
+  Widget _buildHome() => switch (_appSignIn) {
+    null when _emailToken != null => switch (parseServerAddress(
+      widget.page!.address.origin,
+    )) {
+      final server? => EmailConfirmationScreen(
         gateway: widget.gateway,
-        server: parseServerAddress(widget.page!.address.origin)!,
+        server: server,
         token: _emailToken,
         leave: widget.page!.leave,
       ),
-      null when _restoring != null => const _Splash(),
-      null => _signIn(_serverToAsk, opened: widget.opened),
-      AppSignInRequest request => SignInScreen(
-        gateway: widget.gateway,
-        browser: widget.browser,
-        ssoReturns: widget.ssoReturns,
-        initialServer: widget.page!.address.origin,
-        onSignedIn: (api, _) => _navigator.currentState!.pushReplacement(
-          MaterialPageRoute<void>(
-            builder: (_) => AppSignInScreen(
-              api: api,
-              request: request,
-              leave: widget.page!.leave,
-            ),
+      null => const AppSignInBrokenScreen(
+        reason: 'This page has no valid server origin.',
+      ),
+    },
+    null when _restoring != null => const _Splash(),
+    null => _signIn(_serverToAsk, opened: widget.opened),
+    AppSignInRequest request => SignInScreen(
+      gateway: widget.gateway,
+      browser: widget.browser,
+      ssoReturns: widget.ssoReturns,
+      initialServer: widget.page!.address.origin,
+      onSignedIn: (api, _) => _navigator.currentState!.pushReplacement(
+        MaterialPageRoute<void>(
+          builder: (_) => AppSignInScreen(
+            api: api,
+            request: request,
+            leave: widget.page!.leave,
           ),
         ),
       ),
-      AppSignInRefused() => const Scaffold(
-        body: Center(child: Text('Returning to the app…')),
-      ),
-      AppSignInBroken(:final reason) => AppSignInBrokenScreen(reason: reason),
-    },
-  );
+    ),
+    AppSignInRefused() => const Scaffold(
+      body: Center(child: Text('Returning to the app…')),
+    ),
+    AppSignInBroken(:final reason) => AppSignInBrokenScreen(reason: reason),
+  };
 
   /// _signIn is the sign-in screen of server; the first one shows the return
   /// the client opened on, and one after a sign-out or a link none.
@@ -306,9 +365,15 @@ class _DalbangAppState extends State<DalbangApp> {
     starts: widget.mcpStarts,
     xStarts: widget.xStarts,
     signOut: () async {
-      await api.signOut();
-      await _forgetSession();
-      _showSignIn(_serverToAsk);
+      try {
+        await api.signOut();
+      } on Exception {
+        // An offline or expired server session never traps the person signed
+        // in locally.
+      } finally {
+        await _forgetSession();
+        _showSignIn(_serverToAsk);
+      }
     },
   );
 
