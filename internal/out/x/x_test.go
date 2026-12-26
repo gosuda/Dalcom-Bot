@@ -828,3 +828,55 @@ func TestXMentions_timesOut(t *testing.T) {
 		}
 	})
 }
+
+type historyStore struct {
+	*tokenStore
+	all []port.Secret
+}
+
+func (h *historyStore) AllRefreshTokens(context.Context) ([]port.Secret, error) {
+	return h.all, nil
+}
+
+// TestIssued_keepsRotatedRefreshTokens: when X rotates the account's refresh
+// token across replies, Issued retains both the new token and the replaced
+// tokens so the scrubber continues masking any rotated token X echoes back.
+func TestIssued_keepsRotatedRefreshTokens(t *testing.T) {
+	api := xapi.Start(t)
+	ada := api.AddUser("ada_l")
+	m1 := api.Mention(ada, "@dalbang_bot first")
+	m2 := api.Mention(ada, "@dalbang_bot second")
+
+	cfg, store := config(api)
+	c := clientOf(api, cfg)
+
+	if err := c.ReplyX(t.Context(), m1, port.XConfirmation); err != nil {
+		t.Fatalf("first ReplyX: %v", err)
+	}
+	afterFirst := store.token()
+
+	if err := c.ReplyX(t.Context(), m2, port.XConfirmation); err != nil {
+		t.Fatalf("second ReplyX: %v", err)
+	}
+	afterSecond := store.token()
+
+	issued := c.Issued()
+	for name, tok := range map[string]port.Secret{"first rotated": afterFirst, "second rotated": afterSecond} {
+		if !slices.ContainsFunc(issued, tok.Equal) {
+			t.Errorf("Issued lost the %s refresh token", name)
+		}
+	}
+
+	reloaded, err := x.New(x.Config{
+		Tokens: &historyStore{tokenStore: store, all: []port.Secret{afterSecond, afterFirst}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("New with historyStore: %v", err)
+	}
+
+	for name, tok := range map[string]port.Secret{"first rotated": afterFirst, "second rotated": afterSecond} {
+		if !slices.ContainsFunc(reloaded.Issued(), tok.Equal) {
+			t.Errorf("reloaded Issued lost the %s refresh token", name)
+		}
+	}
+}

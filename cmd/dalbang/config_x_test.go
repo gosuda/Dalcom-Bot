@@ -159,3 +159,37 @@ func TestXAdapter_needsAStoredTokenItCanUse(t *testing.T) {
 		}
 	}
 }
+
+func TestXTokens_retainsRotatedTokensAcrossReloads(t *testing.T) {
+	cfg := bubbleConfig(t)
+	cfg.X = xAccount{AccountID: "1234567890", ClientID: "dalbang-app"}
+	cfg.X.clientSecret = port.NewSecret([]byte(rand.Text()))
+	cfg.X.bearerToken = port.NewSecret([]byte(rand.Text()))
+	cfg.X.refreshToken = port.NewSecret([]byte(rand.Text()))
+
+	rot1, rot2 := rand.Text(), rand.Text()
+	store := cfg.xTokenStore()
+	if err := store.SetPostingRefreshToken(t.Context(), port.NewSecret([]byte(rot1))); err != nil {
+		t.Fatalf("first SetPostingRefreshToken: %v", err)
+	}
+	if err := store.SetPostingRefreshToken(t.Context(), port.NewSecret([]byte(rot2))); err != nil {
+		t.Fatalf("second SetPostingRefreshToken: %v", err)
+	}
+
+	current, err := store.PostingRefreshToken(t.Context())
+	if err != nil || reveal(current) != rot2 {
+		t.Fatalf("PostingRefreshToken = %q, %v; want %q", reveal(current), err, rot2)
+	}
+
+	_, secretsFn, err := cfg.xAdapter(nil)
+	if err != nil {
+		t.Fatalf("xAdapter: %v", err)
+	}
+
+	secrets := secretsFn()
+	for _, want := range []string{rot1, rot2, reveal(cfg.X.refreshToken)} {
+		if !slices.ContainsFunc(secrets, port.NewSecret([]byte(want)).Equal) {
+			t.Errorf("scrubber secrets missing rotated/initial token %q", want)
+		}
+	}
+}
