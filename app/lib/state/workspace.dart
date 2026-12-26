@@ -139,6 +139,7 @@ final class Workspace extends ChangeNotifier {
 
   Timer? _computerTimer;
   Timer? _serverTimer;
+  var _pollingServer = false;
   var _disposed = false;
 
   /// The attentions raised and not yet ended that this device knows of.
@@ -173,12 +174,26 @@ final class Workspace extends ChangeNotifier {
 
   /// start loads the bots and begins following the computer and server,
   /// and takes what the person opened from outside the window.
+  Future<void> _pollServerState() async {
+    if (_disposed || !_foreground || _pollingServer) {
+      return;
+    }
+    _pollingServer = true;
+    try {
+      await Future.wait([
+        _readServer(),
+        readMcpServers(),
+        readChannels(),
+        readTeam(),
+      ]);
+    } finally {
+      _pollingServer = false;
+    }
+  }
+
   Future<void> start() async {
     _serverTimer = Timer.periodic(_serverPoll, (_) {
-      unawaited(_readServer());
-      unawaited(readMcpServers());
-      unawaited(readChannels());
-      unawaited(readTeam());
+      unawaited(_pollServerState());
     });
     _returnSubscription = returns.listen((r) => unawaited(_takeUp(r)));
     notifier?.openings.addListener(_takeOpening);
@@ -484,8 +499,7 @@ final class Workspace extends ChangeNotifier {
     // A sign-in or an X link finishes in the browser, so the servers and
     // channels are read again when the person comes back.
     if (value) {
-      unawaited(readMcpServers());
-      unawaited(readChannels());
+      unawaited(_pollServerState());
     }
   }
 

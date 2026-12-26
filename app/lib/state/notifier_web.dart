@@ -29,6 +29,7 @@ final class _BrowserNotifier implements Notifier {
   }
 
   final _shown = <String, web.Notification>{};
+  var _muted = false;
 
   @override
   final openings = Openings();
@@ -38,6 +39,7 @@ final class _BrowserNotifier implements Notifier {
 
   @override
   Future<bool> enable() async {
+    _muted = false;
     if (web.Notification.permission == 'default') {
       await web.Notification.requestPermission().toDart;
     }
@@ -45,8 +47,16 @@ final class _BrowserNotifier implements Notifier {
   }
 
   @override
+  void disable() {
+    _muted = true;
+    for (final id in _shown.keys.toList()) {
+      dismiss(id);
+    }
+  }
+
+  @override
   void show(Notice notice) {
-    if (web.Notification.permission != 'granted') {
+    if (_muted || web.Notification.permission != 'granted') {
       return;
     }
     _shown.remove(notice.id)?.close();

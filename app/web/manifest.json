@@ -3,10 +3,10 @@
     "short_name": "dalbang",
     "start_url": ".",
     "display": "standalone",
-    "background_color": "#0175C2",
-    "theme_color": "#0175C2",
-    "description": "The dalbang client.",
-    "orientation": "portrait-primary",
+    "background_color": "#111113",
+    "theme_color": "#DA702C",
+    "description": "Calm workspace and executive-function assistant.",
+    "orientation": "any",
     "prefer_related_applications": false,
     "icons": [
         {

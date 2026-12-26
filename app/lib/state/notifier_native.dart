@@ -101,6 +101,7 @@ final class SystemNotifier implements Notifier {
 
   /// Whether the system took the app's notification setup.
   var _ready = false;
+  var _muted = false;
 
   @override
   final openings = Openings();
@@ -110,6 +111,7 @@ final class SystemNotifier implements Notifier {
 
   @override
   Future<bool> enable() async {
+    _muted = false;
     if (!_ready) {
       return false;
     }
@@ -142,8 +144,16 @@ final class SystemNotifier implements Notifier {
   }
 
   @override
+  void disable() {
+    _muted = true;
+    for (final id in _numbers.keys.toList()) {
+      dismiss(id);
+    }
+  }
+
+  @override
   void show(Notice notice) {
-    if (!_ready) {
+    if (!_ready || _muted) {
       return;
     }
     final number = _numbers.putIfAbsent(notice.id, () => _next++);
