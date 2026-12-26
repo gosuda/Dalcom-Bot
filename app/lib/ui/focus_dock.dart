@@ -112,7 +112,7 @@ class _FocusDockState extends State<FocusDock> {
               const SizedBox(height: 8),
               _buildBodyDoublingRow(theme, comfort, focus, now),
               const SizedBox(height: 8),
-              _buildParkingLot(theme, comfort),
+              _buildParkingLot(comfort),
             ],
           ),
         ),
@@ -237,7 +237,7 @@ class _FocusDockState extends State<FocusDock> {
     );
   }
 
-  Widget _buildParkingLot(ThemeData theme, ComfortPreferences comfort) {
+  Widget _buildParkingLot(ComfortPreferences comfort) {
     final parked = comfort.parkedThoughts;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,

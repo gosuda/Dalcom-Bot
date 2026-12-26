@@ -100,7 +100,7 @@ ColorScheme _schemeFor({
             onSurface: Color(0xFF000000),
           );
   }
-  final seed = const Color(0xFFB3541E);
+  const seed = Color(0xFFB3541E);
   if (isDark) {
     final soft = palette == CalmPalette.softNight;
     final bg = soft ? const Color(0xFF212225) : const Color(0xFF111113);
