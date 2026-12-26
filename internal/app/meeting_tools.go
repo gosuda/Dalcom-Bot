@@ -99,6 +99,8 @@ var joinMeetingTool = typedTool[joinMeetingArgs]{
 			return toolResult{}, err
 		}
 
+		env.r.a.computers.machine(env.owner).setMeetingBot(env.r.bot)
+
 		return textResult(fmt.Sprintf("Joined the meeting at %s as %s, with camera and microphone off and the captions on. "+
 			"Read what is said with read_captions.", a.URL, name)), nil
 	},
@@ -123,6 +125,10 @@ var readCaptionsTool = typedTool[readCaptionsArgs]{
 	Effect:      port.EffectRead,
 	Untrusted:   true,
 	run: func(ctx context.Context, env *taskEnv, a readCaptionsArgs) (toolResult, error) {
+		if err := env.checkMeetingOwner(); err != nil {
+			return toolResult{}, err
+		}
+
 		var read port.CaptionRead
 
 		err := env.meeting(ctx, false, func(ctx context.Context, m port.Meeting) error {
@@ -168,9 +174,20 @@ var leaveMeetingTool = typedTool[leaveMeetingArgs]{
 	Description: "Leave the meeting the computer's browser is in and close its tab.",
 	Effect:      port.EffectWrite,
 	run: func(ctx context.Context, env *taskEnv, _ leaveMeetingArgs) (toolResult, error) {
-		if err := env.meeting(ctx, false, func(ctx context.Context, m port.Meeting) error { return m.LeaveMeeting(ctx) }); err != nil {
+		if err := env.checkMeetingOwner(); err != nil {
 			return toolResult{}, err
 		}
+
+		mach := env.r.a.computers.machine(env.owner)
+		if err := env.meeting(ctx, false, func(ctx context.Context, m port.Meeting) error { return m.LeaveMeeting(ctx) }); err != nil {
+			if errors.Is(err, port.ErrNotFound) {
+				mach.clearMeetingBot(env.r.bot)
+			}
+
+			return toolResult{}, err
+		}
+
+		mach.clearMeetingBot(env.r.bot)
 
 		return textResult("Left the meeting."), nil
 	},
@@ -190,7 +207,36 @@ func (a *agent) addMeetingTools(tb *toolbox) {
 
 // errNoMeeting fails a read or a leave on a computer that is not Ready,
 // or whose browser does not answer: neither can be in a meeting.
-var errNoMeeting = fmt.Errorf("the computer's browser is in no meeting: %w", port.ErrNotFound)
+var (
+	errNoMeeting       = fmt.Errorf("the computer's browser is in no meeting: %w", port.ErrNotFound)
+	errOtherBotMeeting = fmt.Errorf("another bot of this account joined the meeting: %w", port.ErrForbidden)
+)
+
+func (env *taskEnv) checkMeetingOwner() error {
+	owner := env.r.a.computers.machine(env.owner).meetingOwner()
+	if owner != "" && owner != env.r.bot {
+		return errOtherBotMeeting
+	}
+
+	return nil
+}
+
+// leaveJoinedMeeting leaves the browser meeting when this runner's bot joined
+// it and its task is stopped by a person, so a stopped task does not leave the
+// bot attending silently.
+func (env *taskEnv) leaveJoinedMeeting(ctx context.Context) {
+	if env == nil || env.r.a.ch.Meetings == nil || env.r.a.computers.backend() != nil {
+		return
+	}
+
+	mach := env.r.a.computers.machine(env.owner)
+	if mach.meetingOwner() != env.r.bot {
+		return
+	}
+
+	_ = env.meeting(ctx, false, func(ctx context.Context, m port.Meeting) error { return m.LeaveMeeting(ctx) })
+	mach.clearMeetingBot(env.r.bot)
+}
 
 // meeting runs use on the meeting side of the browser of the account's
 // computer. Only a join, open, wakes the computer and opens its browser,

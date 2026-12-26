@@ -273,6 +273,7 @@ func (a *agent) toolsFor(ctx context.Context, b port.Bot, task port.TaskID, caps
 	}
 
 	addMemoryTools(&tb, b)
+	addFocusTools(&tb, b)
 
 	if a.keys.server != nil {
 		tb.add(vaultItemsTool)

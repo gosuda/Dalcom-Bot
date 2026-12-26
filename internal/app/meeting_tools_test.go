@@ -354,3 +354,81 @@ func TestJoinMeeting_fitsTheBotName(t *testing.T) {
 		})
 	}
 }
+
+// TestMeeting_otherBotCannotReadOrLeave: a meeting joined by one bot of an
+// account cannot be read with read_captions or left by another bot of the
+// same account.
+func TestMeeting_otherBotCannotReadOrLeave(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const meet = "https://meet.google.com/abc-defg-hij"
+
+		c := newChans(t)
+		c.meetings.Say("Ada", "Confidential update")
+
+		otherBot, err := c.app.CreateBot(t.Context(), c.p, port.BotSettings{Name: "Other", Model: testModel})
+		if err != nil {
+			t.Fatalf("CreateBot: %v", err)
+		}
+
+		c.model.Script(model.Calls(model.Call("call-join", "join_meeting", map[string]string{"url": meet})), model.Text("Joined."))
+		c.post("Join the standup")
+		c.allowAsAsked()
+
+		read := model.Call("call-read", "read_captions", map[string]any{})
+		leave := model.Call("call-leave", "leave_meeting", map[string]any{})
+		c.model.Script(model.Calls(read, leave), model.Text("Refused."))
+
+		if _, err := c.app.PostMessage(t.Context(), c.p, otherBot.ID, port.ChatMessage{Text: "Read the standup"}); err != nil {
+			t.Fatalf("PostMessage: %v", err)
+		}
+		synctest.Wait()
+
+		if in, _ := c.meetings.In(); !in {
+			t.Error("the meeting was left by another bot, want it still open for the joining bot")
+		}
+
+		for _, req := range c.model.Requests() {
+			for _, msg := range req.Transcript {
+				if strings.Contains(resultTextOf(msg), "Confidential update") {
+					t.Error("another bot read the joining bot's captions")
+				}
+			}
+		}
+	})
+}
+
+// TestMeeting_stoppingTaskLeavesMeeting: stopping a task whose bot joined a
+// meeting leaves the meeting automatically rather than leaving the bot
+// attending after the person stopped it.
+func TestMeeting_stoppingTaskLeavesMeeting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const meet = "https://meet.google.com/abc-defg-hij"
+
+		c := newChans(t)
+		c.meetings.Say("Ada", "Standup started")
+		join := model.Call("call-join", "join_meeting", map[string]string{"url": meet})
+		read := model.Call("call-read", "read_captions", map[string]any{})
+		nextCard := model.Call("call-shell", "shell", map[string]string{"command": "echo notes"})
+		c.model.Script(model.Calls(join), model.Calls(read), model.Calls(nextCard), model.Text("Done."))
+
+		taskID := c.post("Join and browse")
+		synctest.Wait()
+		for _, card := range c.cards() {
+			c.allow(card)
+		}
+		synctest.Wait()
+
+		if in, _ := c.meetings.In(); !in {
+			t.Fatal("expected the bot to be in the meeting before StopTask")
+		}
+
+		if err := c.app.StopTask(t.Context(), c.p, taskID); err != nil {
+			t.Fatalf("StopTask: %v", err)
+		}
+		synctest.Wait()
+
+		if in, _ := c.meetings.In(); in {
+			t.Error("the browser stayed in the meeting after the joining bot's task was stopped")
+		}
+	})
+}

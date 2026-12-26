@@ -950,3 +950,23 @@ func TestSSO_dailySweepDropsLapsedSignIns(t *testing.T) {
 		must(w.a.ExchangeSSO(t.Context(), grantCode(t, freshTo), fresh.verifier))(t, "ExchangeSSO of the fresh flow")
 	})
 }
+
+// TestSSO_openInviteRefusesProviderDomain: an unaddressed open invite cannot
+// hold an email inside a configured SSO provider's domain before its holder
+// signs in, while an email outside the domain still accepts the invite.
+func TestSSO_openInviteRefusesProviderDomain(t *testing.T) {
+	w := newSSOWorld(t)
+
+	inv, err := w.a.CreateInvite(t.Context(), w.admin, port.InviteRequest{Role: port.RoleMember})
+	mustDo(t, "CreateInvite", err)
+
+	_, err = w.a.AcceptInvite(t.Context(), port.InviteAcceptance{
+		Code: inv.Code, Email: "squatter@example.com", Name: "Squatter", Password: rand.Text() + rand.Text(),
+	})
+	wantCode(t, "AcceptInvite in SSO domain on an open invite", err, port.CodeSSODomain)
+
+	_, err = w.a.AcceptInvite(t.Context(), port.InviteAcceptance{
+		Code: inv.Code, Email: "outside@other.org", Name: "Outside", Password: rand.Text() + rand.Text(),
+	})
+	mustDo(t, "AcceptInvite outside SSO domain", err)
+}
