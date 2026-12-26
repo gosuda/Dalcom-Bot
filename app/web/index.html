@@ -93,14 +93,7 @@
     <div class="preload-title">dalbang</div>
     <div class="preload-sub">Preparing your calm workspace…</div>
   </div>
-  <script>
-    window.addEventListener('flutter-first-frame', function () {
-      var el = document.getElementById('dalbang-preload');
-      if (!el) return;
-      el.style.opacity = '0';
-      setTimeout(function () { el.remove(); }, 200);
-    });
-  </script>
+  <script src="preload.js" defer></script>
   <script src="assets/packages/flutter_soloud/web/init_soloud.js" defer></script>
   <script src="flutter_bootstrap.js" async></script>
 </body>

@@ -49,6 +49,14 @@ type BotView struct {
 	DecidedIDs map[port.ApprovalID]port.Verdict
 }
 
+var activeTaskStateWords = map[port.TaskState]string{
+	port.TaskIdle:     "Working",
+	port.TaskThinking: "Working",
+	port.TaskWorking:  "Working",
+	port.TaskWaiting:  "Waiting",
+	port.TaskBlocked:  "Blocked",
+}
+
 // StatusWord returns a plain-language status word so color is never the sole
 // indicator.
 func (b *BotView) StatusWord() string {
@@ -56,16 +64,18 @@ func (b *BotView) StatusWord() string {
 		return "Needs decision"
 	}
 
+	if word, ok := activeTaskStateWords[b.TaskState]; ok {
+		return word
+	}
+
+	return b.terminalStatusWord()
+}
+
+func (b *BotView) terminalStatusWord() string {
 	switch b.TaskState {
-	case port.TaskIdle, port.TaskThinking, port.TaskWorking:
-		return "Working"
-	case port.TaskWaiting:
-		return "Waiting"
-	case port.TaskBlocked:
-		return "Blocked"
 	case port.TaskFailed:
 		if b.Problem != "" {
-			return "Failed · " + string(b.Problem)
+			return "Failed · " + SanitizeText(string(b.Problem))
 		}
 
 		return "Failed"
@@ -82,6 +92,13 @@ func (b *BotView) StatusWord() string {
 
 		return "Ready"
 	}
+}
+
+// StateConfig configures initial sensory and layout settings for NewState.
+type StateConfig struct {
+	Theme   ThemeName
+	NoColor bool
+	Calm    bool
 }
 
 // State holds the complete deterministic state of the TUI.
@@ -104,11 +121,16 @@ type State struct {
 }
 
 // NewState returns a calm default State.
-func NewState(theme ThemeName, noColor, calm bool) *State {
+func NewState(cfg StateConfig) *State {
+	theme := cfg.Theme
+	if theme == "" {
+		theme = ThemeNight
+	}
+
 	return &State{
 		Theme:         theme,
-		NoColor:       noColor,
-		QuietMode:     calm,
+		NoColor:       cfg.NoColor,
+		QuietMode:     cfg.Calm,
 		ShowFocusDock: true,
 		Width:         100,
 		Height:        30,
@@ -180,16 +202,19 @@ func (s *State) SelectBot(index int) {
 	s.ScrollFromEnd = 0
 }
 
-// ApplyEvent updates botID's view from a live event frame.
-func (s *State) ApplyEvent(botID port.BotID, env EventEnvelope) {
-	var target *BotView
+func (s *State) findBot(botID port.BotID) *BotView {
 	for _, b := range s.Bots {
 		if b.Bot.ID == botID {
-			target = b
-
-			break
+			return b
 		}
 	}
+
+	return nil
+}
+
+// ApplyEvent updates botID's view from a live event frame.
+func (s *State) ApplyEvent(botID port.BotID, env EventEnvelope) {
+	target := s.findBot(botID)
 	if target == nil || env.Seq <= target.LastSeq {
 		return
 	}
@@ -218,15 +243,16 @@ func (s *State) applyMessage(target *BotView, env EventEnvelope, isCurrent bool)
 		return
 	}
 
+	cleanText := SanitizeText(msg.Text)
 	role := string(msg.From)
-	target.Entries = append(target.Entries, ChatEntry{Role: role, Text: msg.Text, At: env.Time})
+	target.Entries = append(target.Entries, ChatEntry{Role: role, Text: cleanText, At: env.Time})
 
 	if msg.From == port.MessageAssistant {
 		if !isCurrent {
 			target.Unread++
 		}
 
-		if extracted := ExtractMicroSteps(msg.Text); len(extracted) > 0 && len(s.Steps) == 0 {
+		if extracted := ExtractMicroSteps(cleanText); len(extracted) > 0 && len(s.Steps) == 0 {
 			s.Steps = extracted
 			s.Notice = fmt.Sprintf("Loaded %d micro-steps into Focus Dock. Use /done as you complete each one.", len(extracted))
 		}
@@ -276,10 +302,8 @@ func (s *State) applyApprovalDecided(target *BotView, payload json.RawMessage) {
 	kept := make([]PendingApproval, 0, len(target.Approvals))
 	for _, pending := range target.Approvals {
 		if pending.Card.ID == dec.Approval {
-			target.Entries = append(target.Entries, ChatEntry{
-				Role: "approval",
-				Text: fmt.Sprintf("%s on %s -> %s", pending.Card.Action, pending.Card.Target, verdictLabel(dec.Verdict, dec.Source)),
-			})
+			summary := fmt.Sprintf("%s on %s -> %s", SanitizeText(pending.Card.Action), SanitizeText(pending.Card.Target), verdictLabel(dec.Verdict, dec.Source))
+			target.Entries = append(target.Entries, ChatEntry{Role: "approval", Text: summary})
 
 			continue
 		}
@@ -295,9 +319,10 @@ func (s *State) applyReviewDenied(target *BotView, env EventEnvelope) {
 		return
 	}
 
+	summary := fmt.Sprintf("Auto Review stopped %s (%s): %s", SanitizeText(string(rev.Tool)), SanitizeText(rev.Target), SanitizeText(rev.Reason))
 	target.Entries = append(target.Entries, ChatEntry{
 		Role: "review",
-		Text: fmt.Sprintf("Auto Review stopped %s (%s): %s", rev.Tool, rev.Target, rev.Reason),
+		Text: summary,
 		At:   env.Time,
 	})
 }
@@ -311,17 +336,23 @@ func verdictLabel(v port.Verdict, src port.DecisionSource) string {
 	case port.DecidedOnAbandon:
 		return "Cancelled"
 	case port.DecidedByPerson:
-		switch v {
-		case port.VerdictAllowOnce:
-			return "Allowed once"
-		case port.VerdictAlwaysAllow:
-			return "Always allowed"
-		case port.VerdictDeny:
-			return "Denied"
-		}
+		return personVerdictLabel(v)
+	default:
+		return SanitizeText(string(v))
 	}
+}
 
-	return string(v)
+func personVerdictLabel(v port.Verdict) string {
+	switch v {
+	case port.VerdictAllowOnce:
+		return "Allowed once"
+	case port.VerdictAlwaysAllow:
+		return "Always allowed"
+	case port.VerdictDeny:
+		return "Denied"
+	default:
+		return SanitizeText(string(v))
+	}
 }
 
 // ExtractMicroSteps pulls Markdown checklist lines (- [ ] or - [x]) out of text.
@@ -334,12 +365,12 @@ func ExtractMicroSteps(text string) []MicroStep {
 		case strings.HasPrefix(trimmed, "- [ ] "):
 			step := strings.TrimSpace(strings.TrimPrefix(trimmed, "- [ ] "))
 			if step != "" {
-				out = append(out, MicroStep{Text: step, Done: false})
+				out = append(out, MicroStep{Text: SanitizeText(step), Done: false})
 			}
 		case strings.HasPrefix(trimmed, "- [x] "), strings.HasPrefix(trimmed, "- [X] "):
 			step := strings.TrimSpace(trimmed[6:])
 			if step != "" {
-				out = append(out, MicroStep{Text: step, Done: true})
+				out = append(out, MicroStep{Text: SanitizeText(step), Done: true})
 			}
 		}
 	}
@@ -399,22 +430,25 @@ func (s *State) StartFocus(now time.Time, arg string) {
 		return
 	}
 
-	minutes := 25
-	label := "Steady focus"
-
-	if trimmed != "" {
-		parts := strings.Fields(trimmed)
-		if n, err := strconv.Atoi(parts[0]); err == nil && n >= 1 && n <= 180 {
-			minutes = n
-			if len(parts) > 1 {
-				label = strings.Join(parts[1:], " ")
-			}
-		} else {
-			label = trimmed
-		}
-	}
-
+	minutes, label := parseFocusArg(trimmed)
 	ends := now.Add(time.Duration(minutes) * time.Minute)
 	s.Focus = &FocusBlock{Label: label, Minutes: minutes, EndsAt: ends}
 	s.Notice = fmt.Sprintf("Body-doubling active: %s (%dm, until %s).", label, minutes, ends.Format("15:04"))
+}
+
+func parseFocusArg(trimmed string) (int, string) {
+	if trimmed == "" {
+		return 25, "Steady focus"
+	}
+
+	parts := strings.Fields(trimmed)
+	if n, err := strconv.Atoi(parts[0]); err == nil && n >= 1 && n <= 180 {
+		if len(parts) > 1 {
+			return n, SanitizeText(strings.Join(parts[1:], " "))
+		}
+
+		return n, "Steady focus"
+	}
+
+	return 25, SanitizeText(trimmed)
 }

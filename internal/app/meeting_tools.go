@@ -149,6 +149,10 @@ var readCaptionsTool = typedTool[readCaptionsArgs]{
 			return toolResult{}, err
 		}
 
+		if err := env.checkMeetingOwner(); err != nil {
+			return toolResult{}, err
+		}
+
 		if len(read.Lines) == 0 {
 			return textResult(fmt.Sprintf("No caption line after line %d yet.", a.After)), nil
 		}
@@ -234,8 +238,10 @@ func (env *taskEnv) leaveJoinedMeeting(ctx context.Context) {
 		return
 	}
 
-	_ = env.meeting(ctx, false, func(ctx context.Context, m port.Meeting) error { return m.LeaveMeeting(ctx) })
-	mach.clearMeetingBot(env.r.bot)
+	err := env.meeting(ctx, false, func(ctx context.Context, m port.Meeting) error { return m.LeaveMeeting(ctx) })
+	if err == nil || errors.Is(err, port.ErrNotFound) {
+		mach.clearMeetingBot(env.r.bot)
+	}
 }
 
 // meeting runs use on the meeting side of the browser of the account's

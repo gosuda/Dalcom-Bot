@@ -53,7 +53,8 @@ final class BodyDoublingBlock {
 
 /// Sensory, reading and executive-function preferences kept on this device.
 final class ComfortPreferences extends ChangeNotifier {
-  ComfortPreferences([SharedPreferencesAsync? prefs]) : _prefs = prefs;
+  ComfortPreferences([SharedPreferencesAsync? prefs])
+    : _prefs = prefs ?? SharedPreferencesAsync();
 
   static const _keyPalette = 'dalbang.comfort.palette';
   static const _keyScale = 'dalbang.comfort.text_scale';
@@ -62,7 +63,7 @@ final class ComfortPreferences extends ChangeNotifier {
   static const _keyQuietMode = 'dalbang.comfort.quiet_mode';
   static const _keyEnterToSend = 'dalbang.comfort.enter_to_send';
 
-  final SharedPreferencesAsync? _prefs;
+  final SharedPreferencesAsync _prefs;
 
   CalmPalette _palette = CalmPalette.system;
   double _textScale = 1.0;
@@ -88,12 +89,8 @@ final class ComfortPreferences extends ChangeNotifier {
 
   /// Loads saved preferences from the device store, ignoring missing values.
   Future<void> load() async {
-    final prefs = _prefs;
-    if (prefs == null) {
-      return;
-    }
     try {
-      final rawPalette = await prefs.getString(_keyPalette);
+      final rawPalette = await _prefs.getString(_keyPalette);
       if (rawPalette != null) {
         for (final candidate in CalmPalette.values) {
           if (candidate.name == rawPalette) {
@@ -102,17 +99,25 @@ final class ComfortPreferences extends ChangeNotifier {
           }
         }
       }
-      final scale = await prefs.getDouble(_keyScale);
+      final scale = await _prefs.getDouble(_keyScale);
       if (scale != null && scale >= 0.9 && scale <= 1.4) {
         _textScale = scale;
       }
-      _spaciousReading = await prefs.getBool(_keySpacious) ?? false;
-      _calmTimers = await prefs.getBool(_keyCalmTimers) ?? false;
-      _quietMode = await prefs.getBool(_keyQuietMode) ?? false;
-      _enterToSend = await prefs.getBool(_keyEnterToSend) ?? false;
+      _spaciousReading = await _prefs.getBool(_keySpacious) ?? false;
+      _calmTimers = await _prefs.getBool(_keyCalmTimers) ?? false;
+      _quietMode = await _prefs.getBool(_keyQuietMode) ?? false;
+      _enterToSend = await _prefs.getBool(_keyEnterToSend) ?? false;
       notifyListeners();
-    } on Exception {
+    } on Object {
       // Keep calm defaults when device storage is unavailable.
+    }
+  }
+
+  void _save(Future<void> Function(SharedPreferencesAsync prefs) write) {
+    try {
+      unawaited(write(_prefs).catchError((Object _) {}));
+    } on Object {
+      // Keep in-memory state when device storage is unavailable.
     }
   }
 
@@ -122,7 +127,7 @@ final class ComfortPreferences extends ChangeNotifier {
     }
     _palette = next;
     notifyListeners();
-    unawaited(_prefs?.setString(_keyPalette, next.name));
+    _save((p) => p.setString(_keyPalette, next.name));
   }
 
   void setTextScale(double next) {
@@ -132,7 +137,7 @@ final class ComfortPreferences extends ChangeNotifier {
     }
     _textScale = clamped;
     notifyListeners();
-    unawaited(_prefs?.setDouble(_keyScale, clamped));
+    _save((p) => p.setDouble(_keyScale, clamped));
   }
 
   void setSpaciousReading(bool value) {
@@ -141,7 +146,7 @@ final class ComfortPreferences extends ChangeNotifier {
     }
     _spaciousReading = value;
     notifyListeners();
-    unawaited(_prefs?.setBool(_keySpacious, value));
+    _save((p) => p.setBool(_keySpacious, value));
   }
 
   void setCalmTimers(bool value) {
@@ -150,7 +155,7 @@ final class ComfortPreferences extends ChangeNotifier {
     }
     _calmTimers = value;
     notifyListeners();
-    unawaited(_prefs?.setBool(_keyCalmTimers, value));
+    _save((p) => p.setBool(_keyCalmTimers, value));
   }
 
   void setQuietMode(bool value) {
@@ -159,7 +164,7 @@ final class ComfortPreferences extends ChangeNotifier {
     }
     _quietMode = value;
     notifyListeners();
-    unawaited(_prefs?.setBool(_keyQuietMode, value));
+    _save((p) => p.setBool(_keyQuietMode, value));
   }
 
   void setEnterToSend(bool value) {
@@ -168,7 +173,7 @@ final class ComfortPreferences extends ChangeNotifier {
     }
     _enterToSend = value;
     notifyListeners();
-    unawaited(_prefs?.setBool(_keyEnterToSend, value));
+    _save((p) => p.setBool(_keyEnterToSend, value));
   }
 
   /// The index of the current next micro-step, or -1 when none is pending.
@@ -251,6 +256,18 @@ final class ComfortPreferences extends ChangeNotifier {
       return;
     }
     _parkedThoughts.removeAt(index);
+    notifyListeners();
+  }
+
+  /// Clears session-bound focus steps, body-doubling blocks and parked
+  /// thoughts when signing out or switching accounts.
+  void clearSessionData() {
+    if (_steps.isEmpty && _parkedThoughts.isEmpty && _focusBlock == null) {
+      return;
+    }
+    _steps.clear();
+    _parkedThoughts.clear();
+    _focusBlock = null;
     notifyListeners();
   }
 }

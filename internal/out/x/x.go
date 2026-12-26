@@ -151,18 +151,27 @@ func New(cfg Config, transport http.RoundTripper) (*Client, error) {
 	}
 
 	c.holdRefresh(stored)
-
-	if history, ok := cfg.Tokens.(refreshHistoryStore); ok {
-		if all, err := history.AllRefreshTokens(context.Background()); err == nil {
-			for _, tok := range all {
-				if tok.Maskable() {
-					c.holdRefresh(tok)
-				}
-			}
-		}
-	}
+	c.loadRefreshHistory(cfg.Tokens)
 
 	return c, nil
+}
+
+func (c *Client) loadRefreshHistory(tokens TokenStore) {
+	history, ok := tokens.(refreshHistoryStore)
+	if !ok {
+		return
+	}
+
+	all, err := history.AllRefreshTokens(context.Background())
+	if err != nil {
+		return
+	}
+
+	for _, tok := range all {
+		if tok.Maskable() {
+			c.holdRefresh(tok)
+		}
+	}
 }
 
 // newClient returns a Client of base and the sign-in page authorize, over
