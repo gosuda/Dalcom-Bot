@@ -54,6 +54,9 @@ abstract interface class Notifier {
   /// Asks the person to let the app notify; true once they have.
   Future<bool> enable();
 
+  /// Pauses notifications on this device until [enable] is called again.
+  void disable();
+
   void show(Notice notice);
 
   void dismiss(String id);

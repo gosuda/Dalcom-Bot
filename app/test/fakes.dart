@@ -1226,11 +1226,25 @@ final class FakeNotifier implements Notifier {
   @override
   final FakeWebPush? webPush;
 
+  var muted = false;
+
   @override
-  Future<bool> enable() async => true;
+  Future<bool> enable() async {
+    muted = false;
+    return true;
+  }
+
+  @override
+  void disable() {
+    muted = true;
+    shown.clear();
+  }
 
   @override
   void show(Notice notice) {
+    if (muted) {
+      return;
+    }
     shown[notice.id] = notice;
     shownIds.add(notice.id);
   }
