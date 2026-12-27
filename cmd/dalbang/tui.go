@@ -1,11 +1,11 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"strings"
@@ -100,30 +100,43 @@ func authenticateTUI(ctx context.Context, client *tui.Client, initialEmail strin
 }
 
 func promptSignIn(ctx context.Context, client *tui.Client, initialEmail string) error {
-	reader := bufio.NewReader(os.Stdin)
-	email := initialEmail
+	email, password, err := promptCredentials(ctx, os.Stderr, tui.NewLineReader(os.Stdin), suppliedCredentials{email: initialEmail, password: os.Getenv("DALBANG_PASSWORD")})
+	if err != nil {
+		return err
+	}
+
+	return client.SignIn(ctx, email, password)
+}
+
+type suppliedCredentials struct {
+	email    string
+	password string
+}
+
+func promptCredentials(ctx context.Context, out io.Writer, lines *tui.LineReader, supplied suppliedCredentials) (string, string, error) {
+	email := strings.TrimSpace(supplied.email)
 
 	if email == "" {
-		fmt.Fprint(os.Stderr, "Email: ")
-		line, err := reader.ReadString('\n')
+		fmt.Fprint(out, "Email: ")
+		line, err := lines.ReadLineContext(ctx)
 		if err != nil {
-			return fmt.Errorf("read email: %w", err)
+			return "", "", fmt.Errorf("read email: %w", err)
 		}
 
 		email = strings.TrimSpace(line)
 	}
 
-	password := os.Getenv("DALBANG_PASSWORD")
+	password := supplied.password
 	if password == "" {
-		fmt.Fprint(os.Stderr, "Password: ")
-		pw, err := tui.ReadPassword(int(os.Stdin.Fd()), reader)
-		fmt.Fprintln(os.Stderr)
+		fmt.Fprint(out, "Password: ")
+		pw, err := lines.ReadPasswordContext(ctx)
+		fmt.Fprintln(out)
 		if err != nil {
-			return fmt.Errorf("read password: %w", err)
+			return "", "", fmt.Errorf("read password: %w", err)
 		}
 
 		password = pw
 	}
 
-	return client.SignIn(ctx, email, password)
+	return email, password, nil
 }

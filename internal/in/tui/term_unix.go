@@ -3,10 +3,14 @@
 package tui
 
 import (
-	"bufio"
+	"context"
+	"errors"
+	"io"
+	"math"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -34,29 +38,65 @@ func enableRawMode(fd int) (func(), bool) {
 	}, true
 }
 
-func disableEcho(fd int) func() {
+func disableEchoFD(fd int) (func(), error) {
+	if fd < 0 {
+		return func() {}, nil
+	}
 	orig, err := unix.IoctlGetTermios(fd, ioctlReadTermios)
+	if errors.Is(err, unix.ENOTTY) {
+		return func() {}, nil
+	}
 	if err != nil {
-		return func() {}
+		return nil, err
 	}
 
 	noEcho := *orig
 	noEcho.Lflag &^= unix.ECHO
-	if unix.IoctlSetTermios(fd, ioctlWriteTermios, &noEcho) != nil {
-		return func() {}
+	if err := unix.IoctlSetTermios(fd, ioctlWriteTermios, &noEcho); err != nil {
+		return nil, err
 	}
 
-	return func() {
-		_ = unix.IoctlSetTermios(fd, ioctlWriteTermios, orig)
-	}
+	return func() { _ = unix.IoctlSetTermios(fd, ioctlWriteTermios, orig) }, nil
 }
 
-// ReadPassword reads one line from r with terminal echo disabled on fd.
-func ReadPassword(fd int, r *bufio.Reader) (string, error) {
-	restore := disableEcho(fd)
-	defer restore()
+func (r *LineReader) disableEcho() (func(), error) {
+	return disableEchoFD(int(r.file.Fd()))
+}
 
-	return readPasswordLine(r)
+func (r *LineReader) readWait(ctx context.Context, buf []byte) (int, error) {
+	fd := r.file.Fd()
+	if fd > math.MaxInt32 {
+		return 0, syscall.EBADF
+	}
+	poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	n, err := unix.Poll(poll, int(promptPoll/time.Millisecond))
+	if errors.Is(err, unix.EINTR) || (err == nil && n == 0) {
+		return 0, errPromptNotReady
+	}
+	if err != nil {
+		return 0, err
+	}
+	if poll[0].Revents&unix.POLLNVAL != 0 {
+		return 0, syscall.EBADF
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	return readPromptBytes(int(fd), buf)
+}
+
+func readPromptBytes(fd int, buf []byte) (int, error) {
+	n, err := unix.Read(fd, buf)
+	if errors.Is(err, unix.EINTR) || errors.Is(err, unix.EAGAIN) {
+		return 0, errPromptNotReady
+	}
+	if err != nil {
+		return 0, err
+	}
+	if n == 0 {
+		return 0, io.EOF
+	}
+	return n, nil
 }
 
 func termSize(fd int) (int, int) {

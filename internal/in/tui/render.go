@@ -5,6 +5,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/clipperhouse/displaywidth"
 )
 
 type frameCtx struct {
@@ -107,8 +109,8 @@ func skipOSC(s string, i int) int {
 // Render draws the full TUI frame for width x height at timestamp now, with
 // zero 1-second ticking timers.
 func Render(s *State, now time.Time) string {
-	width := max(52, s.Width)
-	height := max(16, s.Height)
+	width := max(0, s.Width)
+	height := max(0, s.Height)
 	fc := frameCtx{state: s, pal: s.Palette(), now: now}
 
 	var rows []string
@@ -119,9 +121,16 @@ func Render(s *State, now time.Time) string {
 	}
 
 	footerRows := renderFooter(fc, width)
-	bodyHeight := max(4, height-len(rows)-len(footerRows))
-	rows = append(rows, renderMainColumns(fc, width, bodyHeight)...)
-	rows = append(rows, footerRows...)
+	bodyHeight := height - len(rows) - len(footerRows)
+	if bodyHeight > 0 {
+		rows = append(rows, renderMainColumns(fc, width, bodyHeight)...)
+		rows = append(rows, footerRows...)
+	} else if height > 0 {
+		if room := height - len(rows); room > 0 {
+			count := min(room, len(footerRows))
+			rows = append(rows, footerRows[len(footerRows)-count:]...)
+		}
+	}
 
 	if len(rows) > height {
 		rows = rows[:height]
@@ -151,15 +160,16 @@ func renderTopBar(fc frameCtx, width int) string {
 	left := fmt.Sprintf(" dalbang  ·  %s [%s]%s", botName, status, focusTag)
 	right := fmt.Sprintf("[%s] ", modeTag)
 
-	raw := clipWidth(left, max(10, width-runeLen(right)-1))
-	space := max(1, width-runeLen(raw)-runeLen(right))
+	rightW := displaywidth.String(right)
+	raw := clipWidth(left, max(0, width-rightW-1))
+	space := max(1, width-displaywidth.String(raw)-rightW)
 	line := raw + strings.Repeat(" ", space) + right
 
 	if fc.pal.NoColor {
 		return clipOrPad(line, width)
 	}
 
-	return fc.pal.Surface + fc.pal.bold(fc.pal.Accent, clipOrPad(line, width))
+	return fc.pal.boldOn(fc.pal.Surface, fc.pal.Accent, clipOrPad(line, width))
 }
 
 func formatTopBarFocus(focus *FocusBlock, now time.Time) string {
@@ -285,6 +295,9 @@ func joinColumns(pal Palette, railLines, chatLines, dockLines []string) []string
 
 func renderBotRail(fc frameCtx, width, height int) []string {
 	s, pal := fc.state, fc.pal
+	if height <= 0 {
+		return nil
+	}
 	lines := make([]string, 0, height)
 	lines = append(lines, pal.bold(pal.Text, clipOrPad(" Bots (Alt+Up/Down)", width)))
 
@@ -300,7 +313,7 @@ func renderBotRail(fc frameCtx, width, height int) []string {
 	}
 
 	for len(lines) < height-1 {
-		lines = append(lines, strings.Repeat(" ", width))
+		lines = append(lines, blankLine(pal, width))
 	}
 
 	lines = append(lines, pal.paint(pal.Muted, clipOrPad(" Ctrl+B quiet rail", width)))
@@ -331,6 +344,9 @@ func formatBotRailItem(pal Palette, b *BotView, selected bool, width int) string
 
 func renderChatPane(fc frameCtx, width, height int) []string {
 	s, pal := fc.state, fc.pal
+	if height <= 0 {
+		return nil
+	}
 	cur := s.CurrentBot()
 	var wrapped []string
 
@@ -354,7 +370,7 @@ func renderChatPane(fc frameCtx, width, height int) []string {
 	out := make([]string, 0, height)
 	out = append(out, slice...)
 	for len(out) < height {
-		out = append(out, strings.Repeat(" ", width))
+		out = append(out, blankLine(pal, width))
 	}
 
 	return out
@@ -363,14 +379,14 @@ func renderChatPane(fc frameCtx, width, height int) []string {
 func renderChatEntries(cur *BotView, pal Palette, width int) []string {
 	if cur == nil {
 		return []string{
-			strings.Repeat(" ", width),
+			blankLine(pal, width),
 			pal.paint(pal.Muted, clipOrPad("  No bot open yet. Use /new <name> to create one, or /help for commands.", width)),
 		}
 	}
 
 	if len(cur.Entries) == 0 {
 		return []string{
-			strings.Repeat(" ", width),
+			blankLine(pal, width),
 			pal.paint(pal.Muted, clipOrPad("  Quiet workspace ready. Ask "+SanitizeText(cur.Bot.Name)+" to break down a task, or type /step.", width)),
 		}
 	}
@@ -394,7 +410,7 @@ func formatChatEntry(entry ChatEntry, pal Palette, width int) []string {
 		tag, color = "Safety", pal.Danger
 	}
 
-	inner := max(12, width-4)
+	inner := max(width-4, 1)
 	header := pal.bold(color, clipOrPad("  "+tag, width))
 	bodyLines := wrapText(SanitizeText(entry.Text), inner)
 
@@ -403,12 +419,15 @@ func formatChatEntry(entry ChatEntry, pal Palette, width int) []string {
 	for _, line := range bodyLines {
 		out = append(out, pal.paint(pal.Text, clipOrPad("   "+line, width)))
 	}
-	out = append(out, strings.Repeat(" ", width))
+	out = append(out, blankLine(pal, width))
 
 	return out
 }
 
 func renderFocusDock(fc frameCtx, width, height int) []string {
+	if height <= 0 {
+		return nil
+	}
 	pal := fc.pal
 	divider := pal.paint(pal.Border, strings.Repeat("─", width))
 	lines := make([]string, 0, height)
@@ -420,7 +439,7 @@ func renderFocusDock(fc frameCtx, width, height int) []string {
 	lines = append(lines, renderParkedSection(fc, width)...)
 
 	for len(lines) < height-1 {
-		lines = append(lines, strings.Repeat(" ", width))
+		lines = append(lines, blankLine(pal, width))
 	}
 	if len(lines) > height-1 {
 		lines = lines[:height-1]
@@ -505,10 +524,13 @@ func renderFooter(fc frameCtx, width int) []string {
 	}
 
 	draftText := SanitizeText(string(s.Draft))
-	maxDraft := max(8, width-6)
-	if runeLen(draftText) > maxDraft {
-		runes := []rune(draftText)
-		draftText = "…" + string(runes[len(runes)-(maxDraft-1):])
+	maxDraft := max(0, width-4)
+	if cells := displaywidth.String(draftText); cells > maxDraft {
+		if maxDraft == 0 {
+			draftText = ""
+		} else {
+			draftText = "…" + tailByDisplayWidth(draftText, cells, maxDraft-1)
+		}
 	}
 	prompt := " > " + draftText + "█"
 
@@ -523,18 +545,22 @@ func padLine(pal Palette, text string, width int) string {
 	return pal.paint(pal.Text, clipOrPad(text, width))
 }
 
+func blankLine(pal Palette, width int) string {
+	if width <= 0 {
+		return ""
+	}
+
+	return pal.background(strings.Repeat(" ", width))
+}
+
 func wrapText(text string, width int) []string {
-	if width <= 1 {
-		return []string{text}
+	if width <= 0 {
+		return []string{""}
 	}
 
 	var out []string
 	for para := range strings.SplitSeq(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
 		out = append(out, wrapParagraph(para, width)...)
-	}
-
-	if len(out) == 0 {
-		return []string{""}
 	}
 
 	return out
@@ -546,52 +572,63 @@ func wrapParagraph(para string, width int) []string {
 	}
 
 	var out []string
-	runes := []rune(para)
-	for len(runes) > width {
-		cut := wordBreakCut(runes, width)
-		out = append(out, strings.TrimRight(string(runes[:cut]), " "))
-		runes = []rune(strings.TrimLeft(string(runes[cut:]), " "))
+	for len(para) > 0 {
+		cut := wordBreakCut(para, width)
+		if cut == len(para) {
+			return append(out, para)
+		}
+		out = append(out, strings.TrimRight(para[:cut], " "))
+		para = strings.TrimLeft(para[cut:], " ")
 	}
-
-	if len(runes) > 0 {
-		out = append(out, string(runes))
-	}
-
 	return out
 }
 
-func wordBreakCut(runes []rune, width int) int {
-	for back := width; back > width/2; back-- {
-		if runes[back-1] == ' ' {
-			return back
+func wordBreakCut(text string, width int) int {
+	var end, cells, space int
+	clusters := displaywidth.StringGraphemes(text)
+	for clusters.Next() {
+		cells += clusters.Width()
+		cluster := clusters.Value()
+		if cells > width {
+			if space != 0 {
+				return space
+			}
+			if end == 0 {
+				return len(cluster)
+			}
+			return end
+		}
+		end += len(cluster)
+		if cluster == " " && cells > width/2 {
+			space = end
 		}
 	}
 
-	return width
+	return end
 }
 
-func runeLen(s string) int {
-	return utf8.RuneCountInString(s)
+func tailByDisplayWidth(s string, cells, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	clusters := displaywidth.StringGraphemes(s)
+	for cells > width && clusters.Next() {
+		cells -= clusters.Width()
+		s = s[len(clusters.Value()):]
+	}
+	return s
 }
 
 func clipWidth(s string, width int) string {
 	if width <= 0 {
 		return ""
 	}
-	runes := []rune(s)
-	if len(runes) <= width {
-		return s
-	}
-	if width == 1 {
-		return "…"
-	}
-
-	return string(runes[:width-1]) + "…"
+	return displaywidth.TruncateString(s, width, "…")
 }
 
 func clipOrPad(s string, width int) string {
 	clipped := clipWidth(s, width)
-	pad := width - runeLen(clipped)
+	pad := width - displaywidth.String(clipped)
 	if pad <= 0 {
 		return clipped
 	}

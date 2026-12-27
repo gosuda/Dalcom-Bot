@@ -880,3 +880,44 @@ func TestIssued_keepsRotatedRefreshTokens(t *testing.T) {
 		}
 	}
 }
+
+// TestIssued_historyKeepsCurrentThenNewestDistinct: on reload, Issued lists
+// the current refresh token first, then the newest distinct history tokens
+// in order, skipping zero and short entries and duplicates, up to 64 tokens.
+func TestIssued_historyKeepsCurrentThenNewestDistinct(t *testing.T) {
+	current := port.NewSecret([]byte(rand.Text()))
+
+	history := make([]port.Secret, 80)
+	for i := range history {
+		history[i] = port.NewSecret([]byte(rand.Text() + strconv.Itoa(i)))
+	}
+
+	all := []port.Secret{
+		{},
+		port.NewSecret([]byte(rand.Text()[:port.MinMaskedBytes-1])),
+		history[0],
+		current,
+	}
+	all = append(all, history[1:11]...)
+	all = append(all, history[0])
+	all = append(all, history[11:]...)
+
+	c, err := x.New(x.Config{
+		Tokens: &historyStore{tokenStore: &tokenStore{t: current}, all: all},
+	}, nil)
+	if err != nil {
+		t.Fatalf("New with historyStore: %v", err)
+	}
+
+	issued := c.Issued()
+	if len(issued) != 64 {
+		t.Fatalf("Issued lists %d tokens, want 64", len(issued))
+	}
+
+	want := append([]port.Secret{current}, history[:63]...)
+	for i, tok := range want {
+		if !issued[i].Equal(tok) {
+			t.Errorf("Issued[%d] is not the token wanted at that index", i)
+		}
+	}
+}

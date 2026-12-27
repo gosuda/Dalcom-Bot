@@ -121,7 +121,7 @@ func (p Palette) paint(code, text string) string {
 		return text
 	}
 
-	return code + text + "\x1b[0m"
+	return code + p.Bg + text + "\x1b[0m" + p.Bg
 }
 
 func (p Palette) bold(code, text string) string {
@@ -129,5 +129,24 @@ func (p Palette) bold(code, text string) string {
 		return text
 	}
 
-	return "\x1b[1m" + code + text + "\x1b[0m"
+	return "\x1b[1m" + code + p.Bg + text + "\x1b[0m" + p.Bg
+}
+
+func (p Palette) boldOn(bg, code, text string) string {
+	if p.NoColor || text == "" {
+		return text
+	}
+	if bg == "" {
+		bg = p.Bg
+	}
+
+	return "\x1b[1m" + code + bg + text + "\x1b[0m" + p.Bg
+}
+
+func (p Palette) background(text string) string {
+	if p.NoColor || text == "" || p.Bg == "" {
+		return text
+	}
+
+	return p.Bg + text + "\x1b[0m" + p.Bg
 }

@@ -167,10 +167,20 @@ func (c *Client) loadRefreshHistory(tokens TokenStore) {
 		return
 	}
 
+	c.issuing.Lock()
+	defer c.issuing.Unlock()
+
 	for _, tok := range all {
-		if tok.Maskable() {
-			c.holdRefresh(tok)
+		if len(c.refreshes) >= maxKeptRefreshes {
+			break
 		}
+		if !tok.Maskable() {
+			continue
+		}
+		if slices.ContainsFunc(c.refreshes, tok.Equal) {
+			continue
+		}
+		c.refreshes = append(c.refreshes, tok)
 	}
 }
 
