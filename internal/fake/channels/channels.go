@@ -609,6 +609,11 @@ type Meetings struct {
 	//
 	// +checklocks:mu
 	held chan struct{}
+	// heldCaptions, while set, keeps every Captions waiting until it
+	// closes, before it reads.
+	//
+	// +checklocks:mu
+	heldCaptions chan struct{}
 }
 
 // Join is one meeting joined: its URL and the name it joined as.
@@ -636,6 +641,24 @@ func (m *Meetings) Release() {
 
 	close(m.held)
 	m.held = nil
+}
+
+// HoldCaptions keeps every Captions waiting until ReleaseCaptions or the
+// end of its context.
+func (m *Meetings) HoldCaptions() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.heldCaptions = make(chan struct{})
+}
+
+// ReleaseCaptions lets the Captions calls that HoldCaptions keeps go on.
+func (m *Meetings) ReleaseCaptions() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	close(m.heldCaptions)
+	m.heldCaptions = nil
 }
 
 // Say adds a caption line.
@@ -715,7 +738,19 @@ func (c *meeting) JoinMeeting(ctx context.Context, rawURL, name string) error {
 	return nil
 }
 
-func (c *meeting) Captions(_ context.Context, after int) (port.CaptionRead, error) {
+func (c *meeting) Captions(ctx context.Context, after int) (port.CaptionRead, error) {
+	c.m.mu.Lock()
+	held := c.m.heldCaptions
+	c.m.mu.Unlock()
+
+	if held != nil {
+		select {
+		case <-held:
+		case <-ctx.Done():
+			return port.CaptionRead{}, context.Cause(ctx)
+		}
+	}
+
 	c.m.mu.Lock()
 	in, lines := c.m.in, slices.Clone(c.m.captions[min(after, len(c.m.captions)):])
 	c.m.mu.Unlock()

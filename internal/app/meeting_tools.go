@@ -88,18 +88,18 @@ var joinMeetingTool = typedTool[joinMeetingArgs]{
 
 		// One join at a time on the computer: two that both found no meeting
 		// would each open one, and the browser would then be in two.
-		joins := &env.r.a.computers.machine(env.owner).meetingJoins
-		if !joins.TryLock() {
-			return toolResult{}, fmt.Errorf("another task is joining a meeting on the computer: %w", port.ErrConflict)
+		mach := env.r.a.computers.machine(env.owner)
+		if !mach.meetings.TryAcquire(exclusiveMeeting) {
+			return toolResult{}, fmt.Errorf("another task is using the computer's meeting: %w", port.ErrConflict)
 		}
-		defer joins.Unlock()
+		defer mach.meetings.Release(exclusiveMeeting)
 
 		err = env.meeting(ctx, true, func(ctx context.Context, m port.Meeting) error { return m.JoinMeeting(ctx, a.URL, name) })
 		if err != nil {
 			return toolResult{}, err
 		}
 
-		env.r.a.computers.machine(env.owner).setMeetingBot(env.r.bot)
+		mach.setMeetingBot(env.r.bot)
 
 		return textResult(fmt.Sprintf("Joined the meeting at %s as %s, with camera and microphone off and the captions on. "+
 			"Read what is said with read_captions.", a.URL, name)), nil
@@ -119,37 +119,40 @@ var meetingNames = map[port.MeetingPlatform]string{
 	port.MeetingZoom:       "Zoom",
 }
 
+func (env *taskEnv) readMeetingCaptions(ctx context.Context, after int) (port.CaptionRead, error) {
+	mach := env.r.a.computers.machine(env.owner)
+	if !mach.meetings.TryAcquire(1) {
+		return port.CaptionRead{}, fmt.Errorf("another task is using the computer's meeting: %w", port.ErrConflict)
+	}
+	defer mach.meetings.Release(1)
+
+	if err := env.checkMeetingOwner(); err != nil {
+		return port.CaptionRead{}, err
+	}
+
+	var read port.CaptionRead
+	err := env.meeting(ctx, false, func(ctx context.Context, m port.Meeting) error {
+		var err error
+
+		read, err = m.Captions(ctx, after)
+
+		return err
+	})
+	if mach.holds.refuses(read.Tab) {
+		return port.CaptionRead{}, errPageHeld
+	}
+
+	return read, err
+}
+
 var readCaptionsTool = typedTool[readCaptionsArgs]{
 	Name:        port.ReadCaptionsTool,
 	Description: "Read the caption lines of the meeting the computer's browser is in, after the line numbered after.",
 	Effect:      port.EffectRead,
 	Untrusted:   true,
 	run: func(ctx context.Context, env *taskEnv, a readCaptionsArgs) (toolResult, error) {
-		if err := env.checkMeetingOwner(); err != nil {
-			return toolResult{}, err
-		}
-
-		var read port.CaptionRead
-
-		err := env.meeting(ctx, false, func(ctx context.Context, m port.Meeting) error {
-			var err error
-
-			read, err = m.Captions(ctx, a.After)
-
-			return err
-		})
-		// The captions are page text, read from a tab a fill may have
-		// reached, so the hold of that tab applies after the read. A read
-		// that failed names no tab, and is refused while any tab is held.
-		if env.r.a.computers.machine(env.owner).holds.refuses(read.Tab) {
-			return toolResult{}, errPageHeld
-		}
-
+		read, err := env.readMeetingCaptions(ctx, a.After)
 		if err != nil {
-			return toolResult{}, err
-		}
-
-		if err := env.checkMeetingOwner(); err != nil {
 			return toolResult{}, err
 		}
 
