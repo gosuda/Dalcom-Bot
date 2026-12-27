@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,8 +41,8 @@ var keyActions = map[KeyKind]func(*App, context.Context){
 	KeyCtrlT:    (*App).cycleTheme,
 	KeyCtrlU:    func(a *App, _ context.Context) { a.state.Draft = nil },
 	KeyCtrlX:    (*App).stopCurrentTask,
-	KeyAltUp:    func(a *App, _ context.Context) { a.state.SelectBot(a.state.Selected - 1) },
-	KeyAltDown:  func(a *App, _ context.Context) { a.state.SelectBot(a.state.Selected + 1) },
+	KeyAltUp:    func(a *App, ctx context.Context) { a.selectBot(ctx, a.state.Selected-1) },
+	KeyAltDown:  func(a *App, ctx context.Context) { a.selectBot(ctx, a.state.Selected+1) },
 	KeyPageUp:   func(a *App, _ context.Context) { a.state.ScrollFromEnd += 5 },
 	KeyPageDown: func(a *App, _ context.Context) { a.state.ScrollFromEnd = max(0, a.state.ScrollFromEnd-5) },
 	KeyAltAllow: func(a *App, ctx context.Context) { a.decideOpenCard(ctx, port.VerdictAllowOnce) },
@@ -79,7 +80,7 @@ var slashCommands = map[string]slashHandler{
 		return false
 	},
 	"/stop": func(a *App, ctx context.Context, _ string) bool { a.stopCurrentTask(ctx); return false },
-	"/bot":  func(a *App, _ context.Context, arg string) bool { a.switchBotArg(arg); return false },
+	"/bot":  func(a *App, ctx context.Context, arg string) bool { a.switchBotArg(ctx, arg); return false },
 	"/new":  func(a *App, ctx context.Context, arg string) bool { a.createNewBot(ctx, arg); return false },
 }
 
@@ -456,16 +457,16 @@ func (a *App) showParked() {
 	a.state.Notice = "Parked: " + strings.Join(a.state.ParkedThoughts, " | ")
 }
 
-func (a *App) switchBotArg(arg string) {
+func (a *App) switchBotArg(ctx context.Context, arg string) {
 	if n, err := strconv.Atoi(arg); err == nil && n >= 1 && n <= len(a.state.Bots) {
-		a.state.SelectBot(n - 1)
+		a.selectBot(ctx, n-1)
 
 		return
 	}
 
 	for i, b := range a.state.Bots {
 		if strings.EqualFold(b.Bot.Name, arg) {
-			a.state.SelectBot(i)
+			a.selectBot(ctx, i)
 
 			return
 		}
@@ -497,7 +498,7 @@ func (a *App) createNewBot(ctx context.Context, name string) {
 
 	if bots, err := a.client.ListBots(ctx); err == nil {
 		a.state.SetBots(bots)
-		a.switchBotArg(created.Name)
+		a.switchBotArg(ctx, created.Name)
 		a.syncWatches(ctx)
 	}
 	a.state.Notice = "Created bot " + SanitizeText(created.Name) + "."
@@ -540,23 +541,83 @@ func (a *App) stopCurrentTask(ctx context.Context) {
 
 const maxWatchedBots = 32
 
-func (a *App) syncWatches(ctx context.Context) {
-	for _, b := range a.state.Bots {
-		a.ensureBotWatch(ctx, b.Bot.ID, b.LastSeq)
-	}
+func (a *App) selectBot(ctx context.Context, index int) {
+	a.state.SelectBot(index)
+	a.ensureSelectedWatch(ctx)
 }
 
-func (a *App) ensureBotWatch(ctx context.Context, id port.BotID, lastSeq int64) {
+func (a *App) ensureSelectedWatch(ctx context.Context) {
+	cur := a.state.CurrentBot()
+	if cur == nil {
+		return
+	}
+
+	a.acquireWatch(ctx, cur.Bot.ID, cur.LastSeq, true)
+}
+
+func (a *App) acquireWatch(ctx context.Context, id port.BotID, lastSeq int64, force bool) {
 	a.watchMu.Lock()
 	defer a.watchMu.Unlock()
 
-	if _, exists := a.watched[id]; exists || len(a.watched) >= maxWatchedBots {
+	if _, exists := a.watched[id]; exists {
 		return
+	}
+
+	if len(a.watched) >= maxWatchedBots {
+		if !force {
+			return
+		}
+
+		victim, ok := a.evictionVictimLocked(id)
+		if !ok {
+			return
+		}
+
+		cancel := a.watched[victim]
+		cancel()
+		delete(a.watched, victim)
 	}
 
 	wctx, cancel := context.WithCancel(ctx)
 	a.watched[id] = cancel
 	a.watchWG.Go(func() { a.watchLoop(wctx, id, lastSeq) })
+}
+
+// +checklocks:a.watchMu
+func (a *App) evictionVictimLocked(selected port.BotID) (port.BotID, bool) {
+	watched := a.watched
+
+	for _, b := range slices.Backward(a.state.Bots) {
+		id := b.Bot.ID
+		if id == selected {
+			continue
+		}
+
+		if _, exists := watched[id]; exists {
+			return id, true
+		}
+	}
+
+	var victim port.BotID
+	for id := range watched {
+		if id == selected {
+			continue
+		}
+
+		if victim == "" || id < victim {
+			victim = id
+		}
+	}
+
+	return victim, victim != ""
+}
+
+func (a *App) syncWatches(ctx context.Context) {
+	a.ensureSelectedWatch(ctx)
+
+	for _, b := range a.state.Bots {
+		a.acquireWatch(ctx, b.Bot.ID, b.LastSeq, false)
+	}
 }
 
 func (a *App) stopWatches() {

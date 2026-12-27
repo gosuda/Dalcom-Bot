@@ -21,8 +21,9 @@ import (
 )
 
 const (
-	apiVersionHeader = "1"
-	maxResponseBytes = 2 << 20
+	apiVersionHeader     = "1"
+	maxResponseBytes     = 2 << 20
+	defaultRedirectLimit = 10
 )
 
 // Client speaks the dalbang /v1 JSON and WebSocket protocol.
@@ -141,6 +142,49 @@ func isLoopbackHost(host string) bool {
 	addr, err := netip.ParseAddr(host)
 
 	return err == nil && addr.IsLoopback()
+}
+
+func (c *Client) httpClientForDial() *http.Client {
+	var clone http.Client
+	if c.httpClient != nil {
+		clone = *c.httpClient
+	}
+
+	callerRedirect := clone.CheckRedirect
+	clone.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if callerRedirect != nil {
+			if err := callerRedirect(req, via); err != nil {
+				return err
+			}
+		} else if len(via) >= defaultRedirectLimit {
+			return fmt.Errorf("stopped after %d redirects", defaultRedirectLimit)
+		}
+
+		if req == nil || req.URL == nil {
+			return errors.New("redirect with missing URL")
+		}
+
+		scheme := strings.ToLower(req.URL.Scheme)
+		switch scheme {
+		case "https", "wss":
+			return nil
+		case "http", "ws":
+			if isLoopbackHost(req.URL.Hostname()) {
+				return nil
+			}
+			return fmt.Errorf(
+				"redirect to cleartext %s://%s not allowed for non-loopback host: use https:// or wss://",
+				scheme, req.URL.Host,
+			)
+		default:
+			return fmt.Errorf(
+				"redirect to unsupported scheme %q: only https/wss or loopback http/ws allowed",
+				req.URL.Scheme,
+			)
+		}
+	}
+
+	return &clone
 }
 
 // SetAccessToken configures an existing bearer access token.
@@ -355,7 +399,7 @@ func (c *Client) WatchBotEvents(ctx context.Context, botID port.BotID, after int
 
 func (c *Client) dialBotSocket(ctx context.Context, wsURL string) (*websocket.Conn, error) {
 	conn, resp, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
-		HTTPClient: c.httpClient,
+		HTTPClient: c.httpClientForDial(),
 		HTTPHeader: http.Header{"Dalbang-Api": {apiVersionHeader}},
 	})
 	if resp != nil && resp.Body != nil {
