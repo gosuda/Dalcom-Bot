@@ -79,43 +79,67 @@ class _FocusDockState extends State<FocusDock> {
       final doneCount = comfort.completedStepCount;
       final focus = comfort.focusBlock;
       final now = clock.now();
-      return Card(
-        margin: const EdgeInsets.fromLTRB(12, 4, 12, 0),
-        child: Padding(
-          padding: const EdgeInsets.all(12),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                children: [
-                  const Icon(Icons.spa_outlined, size: 18),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      'Focus & micro-steps',
-                      style: theme.textTheme.titleSmall,
+      return LayoutBuilder(
+        builder: (context, constraints) {
+          final visibleHeight =
+              (MediaQuery.sizeOf(context).height -
+                      MediaQuery.viewInsetsOf(context).bottom)
+                  .clamp(0.0, double.infinity);
+          final available = constraints.maxHeight.isFinite
+              ? constraints.maxHeight
+              : visibleHeight * 0.72;
+          final dockMaxHeight = (available - 28).clamp(0.0, double.infinity);
+          return Card(
+            margin: const EdgeInsets.fromLTRB(12, 4, 12, 0),
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: dockMaxHeight),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        const Icon(Icons.spa_outlined, size: 18),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            'Focus & micro-steps',
+                            style: theme.textTheme.titleSmall,
+                          ),
+                        ),
+                        if (steps.isNotEmpty)
+                          TextButton(
+                            onPressed: comfort.clearSteps,
+                            child: const Text('Clear steps'),
+                          ),
+                        IconButton(
+                          tooltip: 'Close focus dock',
+                          icon: const Icon(Icons.expand_more),
+                          onPressed: widget.onClose,
+                        ),
+                      ],
                     ),
-                  ),
-                  if (steps.isNotEmpty)
-                    TextButton(
-                      onPressed: comfort.clearSteps,
-                      child: const Text('Clear steps'),
+                    _buildStepSection(
+                      theme,
+                      comfort,
+                      steps,
+                      activeIndex,
+                      doneCount,
                     ),
-                  IconButton(
-                    tooltip: 'Close focus dock',
-                    icon: const Icon(Icons.expand_more),
-                    onPressed: widget.onClose,
-                  ),
-                ],
+                    const SizedBox(height: 8),
+                    _buildBodyDoublingRow(theme, comfort, focus, now),
+                    const SizedBox(height: 8),
+                    _buildParkRow(),
+                    if (comfort.parkedThoughts.isNotEmpty)
+                      Flexible(child: _buildParkedChips(comfort)),
+                  ],
+                ),
               ),
-              _buildStepSection(theme, comfort, steps, activeIndex, doneCount),
-              const SizedBox(height: 8),
-              _buildBodyDoublingRow(theme, comfort, focus, now),
-              const SizedBox(height: 8),
-              _buildParkingLot(comfort),
-            ],
-          ),
-        ),
+            ),
+          );
+        },
       );
     },
   );
@@ -128,32 +152,52 @@ class _FocusDockState extends State<FocusDock> {
     int doneCount,
   ) {
     if (steps.isEmpty) {
-      return Row(
-        children: [
-          Expanded(
-            child: TextField(
-              controller: _stepInput,
-              decoration: const InputDecoration(
-                labelText: 'First tiny step (or goal to break down)',
+      final stepField = TextField(
+        controller: _stepInput,
+        decoration: const InputDecoration(
+          labelText: 'First tiny step (or goal to break down)',
+        ),
+        onSubmitted: (_) => _addStep(),
+      );
+      final addStepButton = FilledButton.tonal(
+        onPressed: _addStep,
+        child: const Text('Add step'),
+      );
+      final breakDownButton = OutlinedButton(
+        onPressed: () {
+          final goal = _stepInput.text.trim();
+          widget.askBotBreakdown(goal.isEmpty ? 'my current task' : goal);
+          _stepInput.clear();
+        },
+        child: const Text('Break down'),
+      );
+      return LayoutBuilder(
+        builder: (context, constraints) {
+          if (constraints.maxWidth >= 440) {
+            return Row(
+              children: [
+                Expanded(child: stepField),
+                const SizedBox(width: 8),
+                addStepButton,
+                const SizedBox(width: 8),
+                breakDownButton,
+              ],
+            );
+          }
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              stepField,
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [addStepButton, breakDownButton],
               ),
-              onSubmitted: (_) => _addStep(),
-            ),
-          ),
-          const SizedBox(width: 8),
-          FilledButton.tonal(
-            onPressed: _addStep,
-            child: const Text('Add step'),
-          ),
-          const SizedBox(width: 8),
-          OutlinedButton(
-            onPressed: () {
-              final goal = _stepInput.text.trim();
-              widget.askBotBreakdown(goal.isEmpty ? 'my current task' : goal);
-              _stepInput.clear();
-            },
-            child: const Text('Break down'),
-          ),
-        ],
+            ],
+          );
+        },
       );
     }
     if (activeIndex < 0) {
@@ -237,49 +281,64 @@ class _FocusDockState extends State<FocusDock> {
     );
   }
 
-  Widget _buildParkingLot(ComfortPreferences comfort) {
-    final parked = comfort.parkedThoughts;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
+  Widget _buildParkRow() {
+    return Row(
       children: [
-        Row(
-          children: [
-            Expanded(
-              child: TextField(
-                controller: _parkInput,
-                decoration: const InputDecoration(
-                  labelText: 'Park a side thought for later',
-                ),
-                onSubmitted: (_) => _park(),
+        Expanded(
+          child: TextField(
+            controller: _parkInput,
+            decoration: const InputDecoration(
+              labelText: 'Park a side thought for later',
+            ),
+            onSubmitted: (_) => _park(),
+          ),
+        ),
+        const SizedBox(width: 8),
+        OutlinedButton(onPressed: _park, child: const Text('Park')),
+      ],
+    );
+  }
+
+  Widget _buildParkedChips(ComfortPreferences comfort) {
+    final parked = comfort.parkedThoughts;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        return Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 132),
+            child: SingleChildScrollView(
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  for (var i = 0; i < parked.length; i++)
+                    ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: constraints.maxWidth,
+                      ),
+                      child: InputChip(
+                        label: Text(
+                          parked[i],
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        tooltip: 'Send parked thought to chat',
+                        onPressed: () {
+                          final note = parked[i];
+                          comfort.removeParkedThoughtAt(i);
+                          widget.sendParkedThought(note);
+                        },
+                        onDeleted: () => comfort.removeParkedThoughtAt(i),
+                        deleteButtonTooltipMessage: 'Dismiss parked thought',
+                      ),
+                    ),
+                ],
               ),
             ),
-            const SizedBox(width: 8),
-            OutlinedButton(onPressed: _park, child: const Text('Park')),
-          ],
-        ),
-        if (parked.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.only(top: 8),
-            child: Wrap(
-              spacing: 8,
-              runSpacing: 6,
-              children: [
-                for (var i = 0; i < parked.length; i++)
-                  InputChip(
-                    label: Text(parked[i]),
-                    tooltip: 'Send parked thought to chat',
-                    onPressed: () {
-                      final note = parked[i];
-                      comfort.removeParkedThoughtAt(i);
-                      widget.sendParkedThought(note);
-                    },
-                    onDeleted: () => comfort.removeParkedThoughtAt(i),
-                    deleteButtonTooltipMessage: 'Dismiss parked thought',
-                  ),
-              ],
-            ),
           ),
-      ],
+        );
+      },
     );
   }
 }
