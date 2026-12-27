@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -70,7 +71,7 @@ func (c *computers) machine(owner port.AccountID) *machine {
 
 	m, ok := c.machines[owner]
 	if !ok {
-		m = &machine{c: c, owner: owner, turn: semaphore.NewWeighted(1)}
+		m = &machine{c: c, owner: owner, turn: semaphore.NewWeighted(1), meetings: semaphore.NewWeighted(exclusiveMeeting)}
 		c.machines[owner] = m
 	}
 
@@ -108,17 +109,17 @@ func (c *computers) admit() bool {
 	return true
 }
 
+const exclusiveMeeting = math.MaxInt64
+
 // machine is one account's computer as this process runs it. A change of
 // its state holds turn from its first read of the record to its last write,
 // so changes run one at a time. mu guards what the screen use cases share
 // with the changes: the Ready computer, the screen lease and the idle timer.
 type machine struct {
-	c     *computers
-	owner port.AccountID
-	turn  *semaphore.Weighted
-	// meetingJoins lets one join of a meeting run at a time, so two tasks
-	// cannot both find the browser in no meeting and each open one.
-	meetingJoins sync.Mutex
+	c        *computers
+	owner    port.AccountID
+	turn     *semaphore.Weighted
+	meetings *semaphore.Weighted
 
 	mu sync.Mutex
 	// +checklocks:mu
