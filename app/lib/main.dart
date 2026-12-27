@@ -245,16 +245,10 @@ class _DalbangAppState extends State<DalbangApp> {
           spacious: _comfort.spaciousReading,
           highContrast: true,
         ),
-        builder: (context, child) {
-          if (_comfort.textScale == 1.0 || child == null) {
-            return child ?? const SizedBox.shrink();
-          }
-          return MediaQuery(
-            data: MediaQuery.of(context)
-                .copyWith(textScaler: TextScaler.linear(_comfort.textScale)),
-            child: child,
-          );
-        },
+        builder: (context, child) => ComfortTextScaling(
+          factor: _comfort.textScale,
+          child: child ?? const SizedBox.shrink(),
+        ),
         home: _buildHome(),
       ),
     ),
@@ -484,4 +478,55 @@ class _Splash extends StatelessWidget {
       child: CircularProgressIndicator(semanticsLabel: 'Signing in'),
     ),
   );
+}
+
+/// ComfortTextScaling scales text by [factor] on top of the inherited
+/// text scaler, returning [child] unchanged at a factor of 1.0.
+class ComfortTextScaling extends StatelessWidget {
+  const ComfortTextScaling({
+    super.key,
+    required this.factor,
+    required this.child,
+  });
+
+  final double factor;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    if (factor == 1.0) {
+      return child;
+    }
+    final data = MediaQuery.of(context);
+    return MediaQuery(
+      data: data.copyWith(
+        textScaler: _ComfortTextScaler(data.textScaler, factor),
+      ),
+      child: child,
+    );
+  }
+}
+
+/// _ComfortTextScaler multiplies the inherited scaler by a comfort factor.
+class _ComfortTextScaler extends TextScaler {
+  const _ComfortTextScaler(this._inherited, this._factor);
+
+  final TextScaler _inherited;
+  final double _factor;
+
+  @override
+  double scale(double fontSize) => _inherited.scale(fontSize) * _factor;
+
+  @override
+  double get textScaleFactor => _inherited.scale(1) * _factor;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is _ComfortTextScaler &&
+          _inherited == other._inherited &&
+          _factor == other._factor;
+
+  @override
+  int get hashCode => Object.hash(_inherited, _factor);
 }

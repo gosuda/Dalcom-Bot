@@ -175,17 +175,21 @@ final class Workspace extends ChangeNotifier {
   /// start loads the bots and begins following the computer and server,
   /// and takes what the person opened from outside the window.
   Future<void> _pollServerState() async {
-    if (_disposed || !_foreground || _pollingServer) {
+    if (_disposed || _pollingServer) {
       return;
     }
     _pollingServer = true;
     try {
-      await Future.wait([
-        _readServer(),
-        readMcpServers(),
-        readChannels(),
-        readTeam(),
-      ]);
+      if (!_foreground) {
+        await readTeam();
+      } else {
+        await Future.wait([
+          _readServer(),
+          readMcpServers(),
+          readChannels(),
+          readTeam(),
+        ]);
+      }
     } finally {
       _pollingServer = false;
     }
@@ -716,10 +720,15 @@ final class Workspace extends ChangeNotifier {
   Future<void> readChannels() => _channelRead.run(() async {
     final begun = _channelChangeCount;
     try {
-      channels = _standing(await api.channels(), begun);
-      channelsError = null;
+      final read = await api.channels();
+      if (!_disposed) {
+        channels = _standing(read, begun);
+        channelsError = null;
+      }
     } on Exception catch (e) {
-      channelsError = e.toString();
+      if (!_disposed) {
+        channelsError = e.toString();
+      }
     }
     _spreadChannels();
   });
